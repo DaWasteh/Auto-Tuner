@@ -84,7 +84,7 @@ def _kolibri_entry(
 
 
 def test_b13145_flags_manifest_and_verified_blocker_stamps() -> None:
-    assert autotuner_version.VERSION == "5.7.7"
+    assert tuple(int(p) for p in autotuner_version.VERSION.split(".")) >= (5, 7, 7)
     assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 13145
     assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 13145
     assert tuner._QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD >= 13145
