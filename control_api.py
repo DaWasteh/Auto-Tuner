@@ -13,6 +13,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import tempfile
@@ -107,6 +108,7 @@ class ApiModel:
     expert_used_count_overridable: bool = False
     indexer_top_k_default: int = 0
     indexer_kpool: int = 0
+    available_loras: Tuple[Dict[str, Any], ...] = ()
 
     def openai_dict(self) -> Dict[str, Any]:
         return {
@@ -147,6 +149,8 @@ class ApiModel:
                 else None
             ),
             "indexer_kpool": int(self.indexer_kpool) if self.indexer_kpool > 1 else None,
+            "available_loras": [dict(item) for item in self.available_loras],
+            "lora_count": len(self.available_loras),
         }
 
 
@@ -317,6 +321,7 @@ class ControlApiServer:
         get_settings_callback: Optional[SettingsCallback] = None,
         update_settings_callback: Optional[SettingsCallback] = None,
         reset_settings_callback: Optional[SettingsCallback] = None,
+        lora_updated_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> None:
         self.host = _validated_loopback_host(host)
         self.port = int(port)
@@ -332,6 +337,7 @@ class ControlApiServer:
         self._get_settings_callback = get_settings_callback
         self._update_settings_callback = update_settings_callback
         self._reset_settings_callback = reset_settings_callback
+        self._lora_updated_callback = lora_updated_callback
         self.switch_timeout_s = max(1.0, float(switch_timeout_s))
         self._catalogue_lock = threading.RLock()
         self._models: Dict[str, ApiModel] = {}
@@ -925,6 +931,343 @@ class ControlApiServer:
                 data["restarted"] = False
         return data
 
+    def _active_backend_snapshot(self) -> Tuple[str, str, Optional[str]]:
+        with self._state_lock:
+            ready = bool(
+                self._active_model_id
+                and self._backend_url
+                and not self._loading_model_id
+            )
+            if not ready:
+                raise ControlApiError(
+                    "No active model is running.",
+                    status=409,
+                    code="no_active_model",
+                    backend_untouched=True,
+                )
+            return (
+                self._active_model_id,
+                self._backend_url,
+                self._backend_api_key,
+            )
+
+    def _backend_lora_request(
+        self,
+        backend_url: str,
+        backend_api_key: Optional[str],
+        method: str,
+        body: Optional[bytes] = None,
+        timeout_s: float = 10.0,
+    ) -> Tuple[int, Any]:
+        parts = urlsplit(_validated_backend_url(backend_url))
+        headers: Dict[str, str] = {"Accept": "application/json"}
+        if backend_api_key:
+            headers["Authorization"] = f"Bearer {backend_api_key}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+        conn = http.client.HTTPConnection(
+            parts.hostname, parts.port or 80, timeout=timeout_s
+        )
+        try:
+            conn.request(method, "/lora-adapters", body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(_CONTROL_BODY_LIMIT + 1)
+            status = int(resp.status)
+        except OSError as exc:
+            raise ControlApiError(
+                f"Backend /lora-adapters request failed: {exc}",
+                status=502,
+                code="backend_unreachable",
+                backend_untouched=True,
+            ) from exc
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if len(raw) > _CONTROL_BODY_LIMIT:
+            raise ControlApiError(
+                "Backend /lora-adapters response exceeded size limit.",
+                status=502,
+                code="backend_invalid_response",
+                backend_untouched=True,
+            )
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return status, None
+        try:
+            return status, json.loads(text)
+        except json.JSONDecodeError:
+            return status, text
+
+    @staticmethod
+    def _normalise_live_lora_list(raw: Any) -> List[Dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        enriched: List[Dict[str, Any]] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            try:
+                aid = int(item.get("id", idx))
+            except (TypeError, ValueError):
+                aid = idx
+            path_str = str(item.get("path") or "")
+            try:
+                scale = float(item.get("scale", 0.0))
+            except (TypeError, ValueError):
+                scale = 0.0
+            if not math.isfinite(scale):
+                scale = 0.0
+            filename = Path(path_str).name if path_str else f"adapter-{aid}"
+            stem = Path(path_str).stem if path_str else f"adapter-{aid}"
+            enriched.append(
+                {
+                    "id": aid,
+                    "path": path_str,
+                    "filename": filename,
+                    "name": stem,
+                    "scale": round(scale, 4),
+                    "active": abs(scale) > 1e-9,
+                }
+            )
+        return enriched
+
+    def _sync_live_loras_into_detail(self, adapters: List[Dict[str, Any]]) -> None:
+        with self._state_lock:
+            if isinstance(self._active_detail, dict):
+                model_d = self._active_detail.get("model")
+                if isinstance(model_d, dict):
+                    model_d["lora_adapters"] = [dict(a) for a in adapters]
+                launch_d = self._active_detail.get("launch")
+                if isinstance(launch_d, dict):
+                    launch_d["lora_adapters"] = [dict(a) for a in adapters]
+        if self._lora_updated_callback is not None:
+            try:
+                self._lora_updated_callback([dict(a) for a in adapters])
+            except Exception:
+                pass
+
+    def get_lora_adapters(self) -> Dict[str, Any]:
+        """Query live LoRA adapters on the currently running llama-server."""
+        model_id, backend_url, api_key = self._active_backend_snapshot()
+        status, payload = self._backend_lora_request(backend_url, api_key, "GET")
+        if status == 404 or status == 501:
+            raise ControlApiError(
+                "Active llama-server build does not expose /lora-adapters.",
+                status=501,
+                code="lora_unsupported",
+                backend_untouched=True,
+            )
+        if status >= 400:
+            raise ControlApiError(
+                f"Backend returned HTTP {status} for GET /lora-adapters.",
+                status=502,
+                code="backend_error",
+                backend_untouched=True,
+            )
+        adapters = self._normalise_live_lora_list(payload)
+        self._sync_live_loras_into_detail(adapters)
+        return {
+            "model_id": model_id,
+            "backend_url": backend_url,
+            "adapters": adapters,
+            "count": len(adapters),
+            "active_count": sum(1 for a in adapters if a["active"]),
+        }
+
+    def set_lora_adapters(self, payload: Any) -> Dict[str, Any]:
+        """Hot-swap LoRA adapter scales on the running llama-server without reload."""
+        model_id, backend_url, api_key = self._active_backend_snapshot()
+        cur_status, cur_raw = self._backend_lora_request(backend_url, api_key, "GET")
+        if cur_status == 404 or cur_status == 501:
+            raise ControlApiError(
+                "Active llama-server build does not expose /lora-adapters.",
+                status=501,
+                code="lora_unsupported",
+                backend_untouched=True,
+            )
+        if cur_status >= 400:
+            raise ControlApiError(
+                f"Backend returned HTTP {cur_status} for GET /lora-adapters.",
+                status=502,
+                code="backend_error",
+                backend_untouched=True,
+            )
+        current = self._normalise_live_lora_list(cur_raw)
+        if not current:
+            raise ControlApiError(
+                "No LoRA adapters were preloaded on the active model. "
+                "Configure LoRA adapters in AutoTuner (with or without --lora-init-without-apply) and relaunch first.",
+                status=409,
+                code="no_loras_loaded",
+                backend_untouched=True,
+            )
+
+        disable_all = False
+        merge = False
+        if isinstance(payload, list):
+            requested_items = payload
+        elif isinstance(payload, dict):
+            disable_all = bool(payload.get("disable_all") or payload.get("reset"))
+            merge = bool(payload.get("merge", False))
+            raw_list = payload.get("adapters")
+            if disable_all:
+                requested_items = []
+            elif isinstance(raw_list, list):
+                requested_items = raw_list
+            else:
+                raise ControlApiError(
+                    "Payload must be a JSON array or an object with 'adapters' or 'disable_all': true.",
+                    status=400,
+                    code="invalid_request",
+                    backend_untouched=True,
+                )
+        else:
+            raise ControlApiError(
+                "Payload must be a JSON array or object.",
+                status=400,
+                code="invalid_request",
+                backend_untouched=True,
+            )
+
+        by_id: Dict[int, Dict[str, Any]] = {a["id"]: a for a in current}
+
+        def _resolve_id(item: Dict[str, Any]) -> int:
+            if "id" in item and item["id"] is not None:
+                raw_id = item["id"]
+                if isinstance(raw_id, bool):
+                    raise ControlApiError(
+                        "Adapter id must be an integer.",
+                        status=400,
+                        code="invalid_request",
+                        backend_untouched=True,
+                    )
+                try:
+                    aid = int(raw_id)
+                except (TypeError, ValueError) as exc:
+                    raise ControlApiError(
+                        f"Invalid adapter id: {raw_id!r}.",
+                        status=400,
+                        code="invalid_request",
+                        backend_untouched=True,
+                    ) from exc
+                if aid not in by_id:
+                    raise ControlApiError(
+                        f"Unknown loaded LoRA adapter id: {aid}.",
+                        status=404,
+                        code="lora_not_found",
+                        backend_untouched=True,
+                    )
+                return aid
+            selector = str(
+                item.get("path") or item.get("filename") or item.get("name") or ""
+            ).strip()
+            if not selector:
+                raise ControlApiError(
+                    "Each adapter entry must specify 'id', 'path', 'filename', or 'name'.",
+                    status=400,
+                    code="invalid_request",
+                    backend_untouched=True,
+                )
+            sel_low = selector.lower()
+            # Exact match on path, filename, or stem first, then unique substring match.
+            for a in current:
+                if sel_low in (
+                    a["path"].lower(),
+                    a["filename"].lower(),
+                    a["name"].lower(),
+                ):
+                    return a["id"]
+            matches = [
+                a["id"]
+                for a in current
+                if sel_low in a["filename"].lower() or sel_low in a["name"].lower()
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ControlApiError(
+                    f"Ambiguous LoRA selector {selector!r}; specify exact filename or id.",
+                    status=400,
+                    code="ambiguous_lora",
+                    backend_untouched=True,
+                )
+            raise ControlApiError(
+                f"LoRA adapter {selector!r} is not loaded on the active server.",
+                status=404,
+                code="lora_not_found",
+                backend_untouched=True,
+            )
+
+        if disable_all:
+            target_scales: Dict[int, float] = {a["id"]: 0.0 for a in current}
+        else:
+            target_scales = (
+                {a["id"]: float(a["scale"]) for a in current}
+                if merge
+                else {a["id"]: 0.0 for a in current}
+            )
+            for item in requested_items:
+                if not isinstance(item, dict):
+                    raise ControlApiError(
+                        "Each adapter entry must be a JSON object.",
+                        status=400,
+                        code="invalid_request",
+                        backend_untouched=True,
+                    )
+                aid = _resolve_id(item)
+                if item.get("enabled") is False:
+                    scale = 0.0
+                else:
+                    raw_scale = item.get("scale", 1.0)
+                    if isinstance(raw_scale, bool):
+                        raise ControlApiError(
+                            "Adapter scale must be a number.",
+                            status=400,
+                            code="invalid_request",
+                            backend_untouched=True,
+                        )
+                    try:
+                        scale = float(raw_scale)
+                    except (TypeError, ValueError) as exc:
+                        raise ControlApiError(
+                            f"Invalid adapter scale: {raw_scale!r}.",
+                            status=400,
+                            code="invalid_request",
+                            backend_untouched=True,
+                        ) from exc
+                    if not math.isfinite(scale) or scale < -10.0 or scale > 10.0:
+                        raise ControlApiError(
+                            "Adapter scale must be a finite number between -10.0 and 10.0.",
+                            status=400,
+                            code="invalid_request",
+                            backend_untouched=True,
+                        )
+                target_scales[aid] = round(scale, 4)
+
+        post_body = json.dumps(
+            [{"id": aid, "scale": target_scales[aid]} for aid in sorted(target_scales)]
+        ).encode("utf-8")
+        post_status, post_resp = self._backend_lora_request(
+            backend_url, api_key, "POST", body=post_body
+        )
+        if post_status >= 400:
+            raise ControlApiError(
+                f"Backend rejected POST /lora-adapters (HTTP {post_status}): {post_resp}",
+                status=502,
+                code="lora_apply_failed",
+                backend_untouched=True,
+            )
+        # Re-read live scales so the response reflects llama-server's exact state.
+        refreshed = self.get_lora_adapters()
+        self._log(
+            f"hot-swapped LoRA adapters on {model_id}: "
+            f"{refreshed['active_count']}/{refreshed['count']} active"
+        )
+        return refreshed
+
     def stop_active(self) -> Dict[str, Any]:
         if self._stop_callback is None:
             raise ControlApiError(
@@ -1147,6 +1490,14 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(200, self.api.reset_model_settings(mid, payload))
                     return
+            if route == "/api/v1/lora-adapters":
+                if self.command == "GET":
+                    self._send_json(200, self.api.get_lora_adapters())
+                    return
+                if self.command in ("POST", "PUT", "PATCH"):
+                    payload_any = self._read_json_any(_CONTROL_BODY_LIMIT)
+                    self._send_json(200, self.api.set_lora_adapters(payload_any))
+                    return
             if route == "/api/v1/stop" and self.command == "POST":
                 # Consume/validate an optional empty object so accidental large
                 # request bodies cannot be left unread on a keep-alive socket.
@@ -1188,6 +1539,17 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
                 "Request body is too large.", status=413, code="request_too_large"
             )
         return self.rfile.read(length)
+
+    def _read_json_any(self, limit: int) -> Any:
+        body = self._read_body(limit)
+        try:
+            return json.loads(body.decode("utf-8") if body else "{}")
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ControlApiError(
+                "Request body must be valid UTF-8 JSON.",
+                status=400,
+                code="invalid_json",
+            ) from exc
 
     def _read_json(self, limit: int) -> Dict[str, Any]:
         body = self._read_body(limit)

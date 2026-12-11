@@ -3,6 +3,25 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.7.9 — Multi-LoRA Adapter Support (`--lora` / `--lora-init-without-apply`), Live `/lora-adapters` Hot-Swap & Engram/LoRA Control API Telemetry
+
+- **Automatic GGUF LoRA discovery, metadata inspection & compatibility ranking (`scanner.py`, `scan models/scan_lazarus.py`):**
+  - Bumped `_METADATA_CACHE_SCHEMA = 9` to extract `__lora_tensors__`, `__lora_rank__` (handling both 2D `(in, rank)` and 3D MoE `(in, rank, n_experts)` `*.lora_a` tensors such as `Qwen4-35B-A3B` MoE adapters), and `__lora_tensor_type__` (`F16`/`F32`/`BF16`) directly from GGUF headers.
+  - Added `metadata_is_lora_adapter()`, `lora_metadata_summary()`, `is_lora_compatible()`, `_find_lora_candidates()`, `engram_quant_info()`, and `LoraAdapterSpec`. LoRA `.gguf` files (in the model directory, `loras/`/`lora/`/`adapters/` subfolders, or parent family folders) are cleanly excluded from standalone model lists and `scan_lazarus.py`, ranked by architecture and size-label compatibility (ignoring spaces/slashes in `general.base_model.0.name`), and attached to `ModelEntry.lora_candidates` / `folder_loras`.
+- **Windows-safe multi-LoRA launch planning & VRAM accounting (`tuner.py`, `tuner.pyi`, `app_settings.py`, `auto_tuner.py`):**
+  - Added `app_settings.get_lora_selection()` / `set_lora_selection()` for per-model multi-LoRA persistence (`adapters: [{path, scale, enabled}]` + `init_without_apply`).
+  - Added `resolve_lora_launch_plan()` and `TunedConfig.lora_vram_gb` (folded into VRAM budgets and `memory_breakdown_dict()["vram"]["lora_gb"]`). Because `llama.cpp`'s `--lora-scaled` parser splits on every `:` (rejecting Windows drive paths like `I:\models\...`), AutoTuner safely emits repeated `--lora <path>` plus `--lora-init-without-apply` whenever custom scales or preloaded-inactive adapters are requested on Windows or managed servers, and automatically applies exact startup scales via `POST /lora-adapters` in `_ServerProbeWorker` right before signalling readiness (zero race condition). Also explicitly posts `scale: 0.0` after startup when `init_without_apply` is active, working around `llama.cpp`'s `common_set_adapter_lora` skip leaving `GET /lora-adapters` reporting stale `scale: 1.0`.
+  - Tightened repeatable-flag deduplication in `build_command()` so user extras never double-load UI-selected `--lora` adapters.
+- **GUI multi-LoRA configuration & Live Hot-Swap dialog (`qt_launcher.py`, all 9 `assets/languages/*.json`):**
+  - Added a `LoRA:` configuration row (`_LoraConfigDialog`) in Launch options to select multiple discovered or custom `.gguf` LoRAs, set per-adapter active/preloaded state (`_ToggleSwitch`) and scale (`-2.00` to `2.00`, widened `108px` spinbox so values like `0,00`/`1,00` never clip under arrows), toggle `--lora-init-without-apply`, or one-click `Preload all compatible (for live hot-swap)`.
+  - Added a non-blocking `⚡ LoRAs…` Live Hot-Swap button & dialog (`_LiveLoraDialog`) in the bottom server bar to toggle, rescale, or disable all preloaded LoRA adapters on a running `llama-server` via `/lora-adapters` in milliseconds without reloading the model, plus a transparent-alpha palette fallback in `_active_theme_colors()` so Light-theme switch tracks always render crisp.
+  - Surfaced configured/active LoRAs in the config preview text, modern card chips (`🎛 LoRA`), server switcher label, and missing-file launch preflight.
+- **Control API live LoRA hot-swap & richer status telemetry (`control_api.py`, `qt_launcher.py`, `integrations/pi/autotuner.ts`, `docs/control-api.md`):**
+  - Added `GET /api/v1/lora-adapters` and `POST /api/v1/lora-adapters` (supporting native arrays, `name`/`filename`/`path` selectors, `merge: true`, and `disable_all: true`) to hot-swap LoRAs from Pi and external tools through AutoTuner's authenticated gateway.
+  - Extended `/api/v1/models` with `available_loras` / `lora_count`, `/api/v1/models/<id>/settings` with `lora_adapters` & `lora_init_without_apply`, and `/api/v1/status` with `model.lora_adapters`, `model.ple_shard_path`, `model.engram_quant`, `model.engram_source` (`external`/`embedded`), `model.engram_file`, and `launch.draft_ngl` / `draft_p_min` / `draft_n_min`.
+  - Refactored `integrations/pi/autotuner.ts` (improving Fallow health score from 90 A → 100 A) and added a `/lora` live hot-swap command.
+- **Tests (`tests/test_v579_lora.py`):** Added unit, Control API, and offscreen Qt dialog regression tests for multi-LoRA scanning, Windows colon-path safety, VRAM accounting, live `/api/v1/lora-adapters` hot-swap, and external/embedded engram telemetry.
+
 ### v5.7.8 — Cross-Quant Shared Engram / n-gram (`--ple`) Table Reuse, Contextual GUI Engram Selector & Cyber Embedded-PLE Accounting Fix
 
 - **Cross-quant shared engram / n-gram (`--ple`) table discovery & reuse (`scanner.py`, `tuner.py`, `scan models/scan_lazarus.py`, `settings/qwen4.yaml`, all 9 language packs):**

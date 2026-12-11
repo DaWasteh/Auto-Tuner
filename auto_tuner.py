@@ -552,6 +552,17 @@ def _print_config(
     ple_shard = getattr(model, "ple_shard", None)
     if ple_shard is not None:
         print(f"  PLE shard (--ple): {ple_shard.name}")
+    lora_specs = list(getattr(model, "lora_adapters", None) or [])
+    if lora_specs:
+        mode_tag = (
+            " [preloaded 0.0, --lora-init-without-apply]"
+            if getattr(model, "lora_init_without_apply", False)
+            else ""
+        )
+        names = ", ".join(
+            f"{s.path.name}@{s.effective_scale:g}" for s in lora_specs
+        )
+        print(f"  LoRA (--lora)   : {names}{mode_tag}")
     non_vis_env = {
         k: v
         for k, v in (getattr(cfg, "env_overrides", None) or {}).items()

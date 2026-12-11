@@ -69,7 +69,9 @@ gateway starts, stops, or the token is regenerated:
 | `POST` | `/api/v1/models/<id>/settings/reset` | Reset a model's active Custom slot back to `Auto` (optional `"restart": true`) |
 | `GET` / `POST` / `PATCH` / `PUT` | `/api/v1/settings` | Shorthand targeting `?model_id=<id>` (or the active/selected model when omitted); `POST /api/v1/settings/reset` resets back to `Auto` |
 | `GET` | `/api/v1/runtimes` | Every llama-server build in the toolbar dropdown, with backend and probed build identity |
-| `GET` | `/api/v1/status` | Idle/loading/ready state plus full launch snapshot & structured `memory` breakdown of the active model |
+| `GET` | `/api/v1/status` | Idle/loading/ready state plus full launch snapshot, live `lora_adapters`, `engram_quant`/`engram_source`, & structured `memory` breakdown |
+| `GET` | `/api/v1/lora-adapters` | Query loaded LoRA adapters and live scales (`id`, `path`, `filename`, `name`, `scale`, `active`) on the active running server |
+| `POST` / `PATCH` / `PUT` | `/api/v1/lora-adapters` | Hot-swap LoRA scales live without reloading the model — accepts native `[{"id": 0, "scale": 1.0}]` or `{"adapters": [{"name": "Cyber-LoRA", "scale": 0.8}], "merge": true}` or `{"disable_all": true}` |
 | `POST` | `/api/v1/switch` | Atomically activate `{"model_id":"…"}` on an optional `runtime_id` and optional `settings` patch (`force_restart` supported) and wait until ready |
 | `POST` | `/api/v1/stop` | Stop only the API-managed model server |
 | any supported OpenAI request | `/v1/*` | Switch from the JSON `model` field, rewrite it to the backend alias, and proxy to llama-server |

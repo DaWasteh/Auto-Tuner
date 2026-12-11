@@ -80,11 +80,13 @@ SKIP_PREFIXES = (
     "engram-",
     "ngram-",
     "ple-",
+    "lora-",
 )
 SKIP_HELPER_RE = re.compile(
-    r"(?:^|[-_.])(mmproj|dflash2?|dspark|eagle3|engram|ngram|ple)(?:[-_.]|\.gguf$)",
+    r"(?:^|[-_.])(mmproj|dflash2?|dspark|eagle3|engram|ngram|ple|lora)(?:[-_.]|\.gguf$)",
     re.IGNORECASE,
 )
+SKIP_HELPER_SUBDIRS = {"lora", "loras", "adapter", "adapters", "engram", "engrams", "ngram", "ngrams", "ple"}
 SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 TEMPLATE_SUSPICIOUS_RE = re.compile(
@@ -668,8 +670,13 @@ def resolve_targets(target_path: str):
         rel = os.path.relpath(f, target_path)
         base = os.path.basename(f)
         base_low = base.lower()
-        if base_low.startswith(SKIP_PREFIXES) or SKIP_HELPER_RE.search(base):
-            skipped.append((rel, "helper file (mmproj/draft/mtp)"))
+        parent_low = os.path.basename(os.path.dirname(f)).lower()
+        if (
+            base_low.startswith(SKIP_PREFIXES)
+            or SKIP_HELPER_RE.search(base)
+            or parent_low in SKIP_HELPER_SUBDIRS
+        ):
+            skipped.append((rel, "helper file (mmproj/draft/mtp/ple/lora)"))
             continue
         m = SPLIT_RE.match(rel)
         if m:

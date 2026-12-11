@@ -10,7 +10,7 @@ import inspect
 from functools import lru_cache, wraps
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from hardware import SystemInfo, GPUInfo, StorageInfo, detect_model_storage
 from scanner import ModelEntry
 from settings_loader import ModelProfile
@@ -2911,6 +2911,7 @@ def memory_breakdown_dict(
     vision_vram = max(0.0, float(getattr(cfg, "vision_vram_gb", 0.0) or 0.0))
     draft_vram = max(0.0, float(getattr(cfg, "draft_vram_gb", 0.0) or 0.0))
     draft_kv_vram = max(0.0, float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0))
+    lora_vram = max(0.0, float(getattr(cfg, "lora_vram_gb", 0.0) or 0.0))
     kv_vram = max(0.0, float(getattr(cfg, "kv_vram_gb", 0.0) or 0.0))
     recurrent_vram = max(
         0.0, float(getattr(cfg, "recurrent_state_vram_gb", 0.0) or 0.0)
@@ -2950,6 +2951,7 @@ def memory_breakdown_dict(
         + vision_vram
         + draft_vram
         + draft_kv_vram
+        + lora_vram
         + kv_vram
         + recurrent_vram
         + runtime_vram
@@ -3001,6 +3003,7 @@ def memory_breakdown_dict(
             "vision_gb": r(vision_vram),
             "draft_gb": r(draft_vram),
             "draft_kv_gb": r(draft_kv_vram),
+            "lora_gb": r(lora_vram),
             "compute_gb": r(compute_vram + runtime_vram + batch_vram),
             "total_used_gb": r(total_vram_used),
             "free_capacity_gb": r(free_vram),
@@ -5758,6 +5761,9 @@ class TunedConfig:
     draft_cache_k: Optional[str] = None
     draft_cache_v: Optional[str] = None
     draft_kv_vram_gb: float = 0.0
+    lora_vram_gb: float = 0.0
+    lora_adapters: List[Dict[str, Any]] = field(default_factory=list)
+    lora_init_without_apply: bool = False
     runtime_capabilities_note: str = ""
 
     warning: Optional[str] = None
@@ -7185,6 +7191,21 @@ def _compute_config(
     vision_vram_gb = 0.0
     vision_ram_gb = 0.0
     draft_vram_gb = 0.0
+    lora_vram_gb = 0.0
+    raw_lora_specs = list(getattr(model, "lora_adapters", None) or [])
+    if raw_lora_specs:
+        lora_bytes = 0
+        for _spec in raw_lora_specs:
+            _lp = getattr(_spec, "path", None)
+            if _lp is None and isinstance(_spec, dict):
+                _lp = _spec.get("path")
+            if _lp is not None:
+                try:
+                    lora_bytes += Path(_lp).stat().st_size
+                except OSError:
+                    pass
+        if lora_bytes > 0:
+            lora_vram_gb = (lora_bytes / (1024**3)) * 1.10
 
     if model.mmproj is not None:
         # Vision model (mmproj) — estimate from file size
@@ -7326,6 +7347,7 @@ def _compute_config(
         free_vram
         - vision_vram_gb
         - draft_vram_gb
+        - lora_vram_gb
         - runtime_vram_overhead_gb
         - shared_host_reserve_gb
     )
@@ -7339,6 +7361,7 @@ def _compute_config(
         primary_free_vram_gb
         - vision_vram_gb
         - draft_vram_gb
+        - lora_vram_gb
         - runtime_vram_overhead_gb
         - shared_host_reserve_gb
     )
@@ -10341,6 +10364,13 @@ def _compute_config(
         draft_cache_k=draft_cache_k,
         draft_cache_v=draft_cache_v,
         draft_kv_vram_gb=float(draft_kv_vram_gb),
+        lora_vram_gb=float(lora_vram_gb),
+        lora_adapters=[
+            spec.to_dict() if hasattr(spec, "to_dict") else dict(spec)
+            for spec in raw_lora_specs
+            if hasattr(spec, "to_dict") or isinstance(spec, dict)
+        ],
+        lora_init_without_apply=bool(getattr(model, "lora_init_without_apply", False)),
         expert_used_count=resolved_expert_used,
         expert_used_count_default=int(_expert_ov_info["default"] or 0),
         indexer_top_k=resolved_indexer_top_k,
@@ -10983,6 +11013,100 @@ def build_diffusion_server_command(
     return cmd
 
 
+def resolve_lora_launch_plan(
+    lora_adapters: Optional[Sequence[Any]],
+    *,
+    init_without_apply: bool = False,
+    prefer_post_start_scales: bool = True,
+) -> Tuple[List[str], List[Dict[str, Any]], bool]:
+    """Compute safe llama-server LoRA CLI flags and optional post-start scales.
+
+    Returns ``(cli_flags, startup_post_scales, uses_init_without_apply)``.
+
+    llama.cpp's ``--lora-scaled`` parser splits on ``':'`` and rejects strings
+    with more than one colon (breaking Windows drive paths like
+    ``I:\\models\\...\\a.gguf:0.8``). Whenever custom scales or preloaded
+    disabled adapters are requested and either ``prefer_post_start_scales`` is
+    True or any path contains ``':'``, we emit repeated ``--lora <path>`` plus
+    ``--lora-init-without-apply`` and return the desired startup scales so the
+    caller applies them via ``POST /lora-adapters`` as soon as ``/health`` turns
+    green.
+    """
+    normalised: List[Tuple[str, float, bool]] = []
+    seen_paths: Set[str] = set()
+    for raw in lora_adapters or []:
+        if isinstance(raw, (str, Path)):
+            path_str = str(raw).strip()
+            scale = 1.0
+            enabled = True
+        elif hasattr(raw, "path"):
+            path_str = str(getattr(raw, "path", "") or "").strip()
+            scale = float(getattr(raw, "scale", 1.0))
+            enabled = bool(getattr(raw, "enabled", True))
+        elif isinstance(raw, dict):
+            path_str = str(raw.get("path") or "").strip()
+            try:
+                scale = float(raw.get("scale", 1.0))
+            except (TypeError, ValueError):
+                scale = 1.0
+            enabled = bool(raw.get("enabled", True))
+        else:
+            continue
+        if not path_str:
+            continue
+        dedup_key = path_str.lower() if os.name == "nt" else path_str
+        if dedup_key in seen_paths:
+            continue
+        seen_paths.add(dedup_key)
+        normalised.append((path_str, scale, enabled))
+
+    if not normalised:
+        return ([], [], False)
+
+    if init_without_apply:
+        flags: List[str] = []
+        post_scales: List[Dict[str, Any]] = []
+        for idx, (path_str, _scale, _enabled) in enumerate(normalised):
+            flags += ["--lora", path_str]
+            # llama.cpp's --lora-init-without-apply skips applying adapters at
+            # boot, but leaves params.lora_adapters[i].scale = 1.0 in memory so
+            # GET /lora-adapters reports scale=1.0 until POST /lora-adapters
+            # explicitly sets scale=0.0. Syncing 0.0 right after /health keeps
+            # llama-server, AutoTuner, Pi, and SuperCalc 100% consistent.
+            post_scales.append({"id": idx, "scale": 0.0, "path": path_str})
+        flags.append("--lora-init-without-apply")
+        return (flags, post_scales, True)
+
+    all_unit_active = all(
+        enabled and abs(scale - 1.0) <= 1e-6 for _p, scale, enabled in normalised
+    )
+    if all_unit_active:
+        flags = []
+        for path_str, _scale, _enabled in normalised:
+            flags += ["--lora", path_str]
+        return (flags, [], False)
+
+    any_colon_in_path = any(":" in path_str for path_str, _s, _e in normalised)
+    if prefer_post_start_scales or any_colon_in_path:
+        flags = []
+        post_scales: List[Dict[str, Any]] = []
+        for idx, (path_str, scale, enabled) in enumerate(normalised):
+            flags += ["--lora", path_str]
+            eff = round(float(scale), 4) if enabled else 0.0
+            post_scales.append({"id": idx, "scale": eff, "path": path_str})
+        flags.append("--lora-init-without-apply")
+        return (flags, post_scales, True)
+
+    flags = []
+    for path_str, scale, enabled in normalised:
+        eff = round(float(scale), 4) if enabled else 0.0
+        if abs(eff - 1.0) <= 1e-6:
+            flags += ["--lora", path_str]
+        else:
+            flags += ["--lora-scaled", f"{path_str}:{eff:g}"]
+    return (flags, [], False)
+
+
 def build_command(
     model: ModelEntry,
     config: TunedConfig,
@@ -10999,6 +11123,9 @@ def build_command(
     prompt_cache_ram_mib: Optional[int] = None,
     enable_metrics: Optional[bool] = None,
     enable_slots_api: Optional[bool] = None,
+    lora_adapters: Optional[Sequence[Any]] = None,
+    lora_init_without_apply: Optional[bool] = None,
+    prefer_post_start_lora_scales: bool = True,
 ) -> List[str]:
     """Build the llama-server command line for ``model`` and ``config``.
 
@@ -11105,6 +11232,24 @@ def build_command(
         )
         if not _user_supplied_ple:
             cmd += ["--ple", str(_ple_shard)]
+
+    _effective_loras = (
+        list(lora_adapters)
+        if lora_adapters is not None
+        else list(getattr(model, "lora_adapters", None) or [])
+    )
+    _effective_lora_init = (
+        bool(lora_init_without_apply)
+        if lora_init_without_apply is not None
+        else bool(getattr(model, "lora_init_without_apply", False))
+    )
+    if _effective_loras:
+        _lora_flags, _lora_post_scales, _lora_uses_init = resolve_lora_launch_plan(
+            _effective_loras,
+            init_without_apply=_effective_lora_init,
+            prefer_post_start_scales=prefer_post_start_lora_scales,
+        )
+        cmd += _lora_flags
     cmd += [
         "-c",
         str(config.ctx),
@@ -11651,30 +11796,41 @@ def build_command(
                 return min(group)
         return flag
 
-    def _flag_keys(seq: List[str]) -> List[str]:
-        keys: List[str] = []
+    def _flag_keys(seq: List[str]) -> List[Any]:
+        keys: List[Any] = []
         j = 0
         n = len(seq)
         while j < n:
             tok = seq[j]
             flag = _flag_name(tok)
+            inline = "=" in tok
             takes_two = flag in _ARG_FLAGS_WITH_TWO_VALUES
             takes_value = flag in _ARG_FLAGS_WITH_VALUES
-            if "=" in tok:
-                keys.append(flag)
+            if inline:
+                val = tok.split("=", 1)[1]
+                keys.append(
+                    (_merge_key(flag), val.strip())
+                    if flag in _REPEATABLE_VALUE_FLAGS
+                    else _merge_key(flag)
+                )
                 j += 1
             elif takes_two and j + 2 < n:
-                keys.append(flag)
+                keys.append(_merge_key(flag))
                 j += 3
             elif takes_value and j + 1 < n:
-                keys.append(flag)
+                val = seq[j + 1]
+                keys.append(
+                    (_merge_key(flag), val.strip())
+                    if flag in _REPEATABLE_VALUE_FLAGS
+                    else _merge_key(flag)
+                )
                 j += 2
             else:
-                keys.append(tok)
+                keys.append(_merge_key(tok))
                 j += 1
         return keys
 
-    seen: set = {_merge_key(flag) for flag in _flag_keys(cmd)}
+    seen: set = set(_flag_keys(cmd))
 
     def _append_unique(src: Optional[List[str]]) -> None:
         if not src:

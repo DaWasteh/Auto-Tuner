@@ -121,6 +121,16 @@ Performance Test Result:
     are several GiB; large infix `…-MTP-…` target models remain normal runnable
     models. EAGLE-3, DFlash, and b10329 DSpark sidecars are also classified from
     GGUF architecture/tensor metadata and receive their required `--spec-type`.
+  - **LoRA adapters (`*-lora*.gguf`, `lora/` / `loras/` / `adapter/` / `adapters/`)**
+    → detected automatically from GGUF adapter headers (`general.type=adapter` /
+    `adapter.type=lora` / `*.lora_a` tensors, including 3D MoE experts and
+    Hadamard-rotated GSQ-RCO quants), excluded from the standalone model list,
+    and filtered by architecture/base-model compatibility. Configure one or more
+    adapters per model via the GUI `LoRA:` selector (with `--lora-init-without-apply`
+    preloading and Windows-safe `--lora` + post-start `POST /lora-adapters`
+    scaling) and live-toggle/scale them at runtime without reloading the base
+    model via **⚡ LoRAs…**, the Control API (`GET/POST /api/v1/lora-adapters`),
+    or Pi (`/autotuner lora`).
 - **Themes and appearance editor** — choose built-in System, Dark, Dark Gray, Light, High Contrast, or the pink-accented Midnight Rose theme in **⚙ Settings**, or copy one in the in-app color/font editor and save it as a safe JSON user theme. See the complete [theme guide](docs/themes.md).
 - **Favorite models stay at the top** — click the star left of a model name
   to mark it. Active and inactive star colors follow the selected theme, and

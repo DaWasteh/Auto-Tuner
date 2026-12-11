@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, cast, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, cast, Tuple
 
 from PyQt6.QtCore import (
     Qt,
@@ -124,12 +124,16 @@ from hardware import (
 from scanner import (
     scan_models,
     group_entries,
+    LoraAdapterSpec,
     ModelEntry,
     read_gguf_metadata,
     metadata_cache_stats,
     is_mmproj_compatible,
     is_draft_compatible,
     is_ple_compatible,
+    is_lora_compatible,
+    lora_metadata_summary,
+    engram_quant_info,
     apply_ple_shard_selection,
     ple_tensor_type_label,
     _model_declares_read_lazy_table,
@@ -159,6 +163,7 @@ from tuner import (
     probe_binary_build_number,
     probe_runtime_capabilities,
     probe_server_help_options,
+    resolve_lora_launch_plan,
     resolve_q2_kv_capability,
     veto_unsafe_mlock,
     RuntimeCapabilities,
@@ -621,6 +626,77 @@ def _send_ctrl_break_to_new_console(pid: int) -> bool:
         return False
 
 
+def _normalise_live_lora_adapters(raw: Any) -> List[Dict[str, Any]]:
+    """Normalise llama-server GET /lora-adapters JSON into enriched dicts."""
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        try:
+            aid = int(item.get("id", idx))
+        except (TypeError, ValueError):
+            aid = idx
+        path_str = str(item.get("path") or "")
+        try:
+            scale = float(item.get("scale", 0.0))
+        except (TypeError, ValueError):
+            scale = 0.0
+        if scale != scale:  # NaN guard
+            scale = 0.0
+        out.append(
+            {
+                "id": aid,
+                "path": path_str,
+                "filename": Path(path_str).name if path_str else f"adapter-{aid}",
+                "name": Path(path_str).stem if path_str else f"adapter-{aid}",
+                "scale": round(scale, 4),
+                "active": abs(scale) > 1e-9,
+            }
+        )
+    return out
+
+
+def _http_get_lora_adapters(
+    base_url: str, api_key: Optional[str] = None, timeout: float = 3.0
+) -> List[Dict[str, Any]]:
+    """Fetch GET /lora-adapters from a running llama-server (call off GUI thread)."""
+    url = str(base_url or "").rstrip("/") + "/lora-adapters"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace") or "[]")
+    return _normalise_live_lora_adapters(data)
+
+
+def _http_post_lora_adapters(
+    base_url: str,
+    scales: Sequence[Dict[str, Any]],
+    api_key: Optional[str] = None,
+    timeout: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """Apply POST /lora-adapters scales and return the refreshed live adapter list."""
+    url = str(base_url or "").rstrip("/") + "/lora-adapters"
+    payload = [
+        {"id": int(item["id"]), "scale": round(float(item.get("scale", 0.0)), 4)}
+        for item in scales
+    ]
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+    return _http_get_lora_adapters(base_url, api_key=api_key, timeout=timeout)
+
+
 class _ServerProbeWorker:
     """Run the readiness and slot probes of server records off the GUI thread.
 
@@ -677,6 +753,23 @@ class _ServerProbeWorker:
             result["ready"] = False
         if result["ready"] and job.get("verify_models"):
             result["served_ids"] = server_model_ids(url, timeout_seconds=0.3)
+        if result["ready"]:
+            startup_scales = job.get("startup_lora_scales")
+            api_key = job.get("api_key")
+            if isinstance(startup_scales, list) and startup_scales:
+                try:
+                    result["live_lora_adapters"] = _http_post_lora_adapters(
+                        url, startup_scales, api_key=api_key, timeout=5.0
+                    )
+                except Exception as exc:
+                    result["lora_apply_error"] = str(exc)
+            elif job.get("has_loras"):
+                try:
+                    result["live_lora_adapters"] = _http_get_lora_adapters(
+                        url, api_key=api_key, timeout=3.0
+                    )
+                except Exception as exc:
+                    result["lora_apply_error"] = str(exc)
         return result
 
     def _run(self) -> None:
@@ -1096,6 +1189,8 @@ def _active_theme_colors(widget: Optional[QWidget] = None) -> Dict[str, str]:
             if manager.current_id != SYSTEM_THEME_ID:
                 return dict(manager.current_definition.colors)
     pal = widget.palette() if widget is not None else (app.palette() if app is not None else None)
+    if pal is not None and app is not None and pal.color(pal.ColorRole.Window).alpha() == 0:
+        pal = app.palette()
     if pal is not None:
         win = pal.color(pal.ColorRole.Window)
         is_light = win.lightness() > 128
@@ -2367,6 +2462,497 @@ class _ApplicationSettingsDialog(QDialog):
         """Allow layouts to compress to the same documented 800px bound."""
         hint = super().minimumSizeHint()
         return QSize(min(hint.width(), 800), hint.height())
+
+
+# ---------------------------------------------------------------------------
+# LoRA adapter configuration & live hot-swap dialogs
+
+
+class _LoraConfigDialog(QDialog):
+    """Select one or more GGUF LoRA adapters, per-adapter scales, and preload mode."""
+
+    def __init__(
+        self,
+        entry: ModelEntry,
+        current_adapters: Sequence[LoraAdapterSpec],
+        init_without_apply: bool,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._entry = entry
+        self.setWindowTitle(f"LoRA Adapters — {_clean_model_name(entry.name)}")
+        self.setModal(True)
+        self.resize(740, 520)
+
+        self._rows: List[Dict[str, Any]] = []
+        self._compat_set = {
+            str(p).lower() if os.name == "nt" else str(p)
+            for p in (getattr(entry, "lora_candidates", None) or [])
+        }
+        self._configured_map: Dict[str, LoraAdapterSpec] = {
+            (str(spec.path).lower() if os.name == "nt" else str(spec.path)): spec
+            for spec in current_adapters
+        }
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        intro = QLabel(
+            "Select one or more GGUF LoRA adapters to load with llama-server (--lora). "
+            "Adapters preloaded with --lora-init-without-apply (or Active unchecked) "
+            "start at scale 0.0 and can be toggled or rescaled live via /lora-adapters "
+            "without reloading the base model."
+        )
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._list_host = QWidget()
+        self._list_layout = QVBoxLayout(self._list_host)
+        self._list_layout.setContentsMargins(6, 6, 6, 6)
+        self._list_layout.setSpacing(6)
+        self._empty_label = QLabel(
+            "No LoRA GGUF files discovered in this model folder or its loras/ subfolder. "
+            "Use 'Add LoRA file…' below to pick any .gguf adapter."
+        )
+        self._empty_label.setWordWrap(True)
+        self._list_layout.addWidget(self._empty_label)
+        self._list_layout.addStretch(1)
+        self._scroll.setWidget(self._list_host)
+        root.addWidget(self._scroll, 1)
+
+        self._chk_init_without_apply = _ToggleSwitch(
+            "Preload all selected LoRAs without applying (--lora-init-without-apply, scale 0.0 for live hot-swap)"
+        )
+        self._chk_init_without_apply.setChecked(bool(init_without_apply))
+        self._chk_init_without_apply.toggled.connect(self._sync_init_mode_enabled)
+        root.addWidget(self._chk_init_without_apply)
+
+        action_row = QHBoxLayout()
+        btn_add = QPushButton("+ Add LoRA file…")
+        btn_add.clicked.connect(self._browse_lora_file)
+        action_row.addWidget(btn_add)
+
+        btn_preload = QPushButton("Preload all compatible (for live hot-swap)")
+        btn_preload.clicked.connect(self._preload_all_compatible)
+        action_row.addWidget(btn_preload)
+
+        btn_clear = QPushButton("Clear all")
+        btn_clear.clicked.connect(self._clear_all)
+        action_row.addWidget(btn_clear)
+        action_row.addStretch(1)
+        root.addLayout(action_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        # Populate discovered folder LoRAs first (compatible first), then custom paths
+        ordered_paths: List[Path] = []
+        seen_keys: set[str] = set()
+        for p in list(getattr(entry, "lora_candidates", None) or []) + list(
+            getattr(entry, "folder_loras", None) or []
+        ):
+            k = str(p).lower() if os.name == "nt" else str(p)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                ordered_paths.append(Path(p))
+        for spec in current_adapters:
+            k = str(spec.path).lower() if os.name == "nt" else str(spec.path)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                ordered_paths.append(Path(spec.path))
+
+        for p in ordered_paths:
+            k = str(p).lower() if os.name == "nt" else str(p)
+            existing = self._configured_map.get(k)
+            self._add_adapter_row(
+                p,
+                loaded=existing is not None,
+                enabled=existing.enabled if existing is not None else True,
+                scale=existing.scale if existing is not None else 1.0,
+            )
+        self._sync_init_mode_enabled(self._chk_init_without_apply.isChecked())
+
+    def _add_adapter_row(
+        self,
+        path: Path,
+        *,
+        loaded: bool = False,
+        enabled: bool = True,
+        scale: float = 1.0,
+    ) -> None:
+        key = str(path).lower() if os.name == "nt" else str(path)
+        for existing in self._rows:
+            if existing["key"] == key:
+                existing["chk_load"].setChecked(True)
+                return
+
+        self._empty_label.setVisible(False)
+        md = read_gguf_metadata(path) if path.is_file() else {}
+        summary = lora_metadata_summary(path, md)
+        compat = (key in self._compat_set) or (
+            bool(md) and is_lora_compatible(self._entry.path, self._entry.metadata or {}, path, md)
+        )
+
+        frame = QFrame()
+        frame.setFrameShape(QFrame.Shape.StyledPanel)
+        frame.setProperty("themeRole", "card")
+        row_l = QHBoxLayout(frame)
+        row_l.setContentsMargins(8, 6, 8, 6)
+        row_l.setSpacing(8)
+
+        chk_load = _ToggleSwitch()
+        chk_load.setChecked(loaded)
+        chk_load.setToolTip("Load this LoRA adapter via --lora at server launch")
+        row_l.addWidget(chk_load)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(2)
+        title_txt = path.name if compat else f"⚠ {path.name}"
+        lbl_title = QLabel(title_txt)
+        lbl_title.setToolTip(str(path))
+        info_col.addWidget(lbl_title)
+
+        meta_bits: List[str] = []
+        if summary.get("rank") is not None:
+            meta_bits.append(f"r={summary['rank']}")
+        if summary.get("alpha") is not None:
+            meta_bits.append(f"α={summary['alpha']:g}")
+        if summary.get("dtype"):
+            meta_bits.append(str(summary["dtype"]))
+        if summary.get("architecture"):
+            meta_bits.append(str(summary["architecture"]))
+        sz = int(summary.get("size_bytes") or 0)
+        if sz > 0:
+            meta_bits.append(f"{sz / (1024 * 1024):.1f} MB")
+        if not path.is_file():
+            meta_bits.append("missing on disk")
+        elif not compat:
+            meta_bits.append("arch/size mismatch — experimental")
+        lbl_meta = QLabel(" · ".join(meta_bits) if meta_bits else str(path))
+        lbl_meta.setProperty("themeRole", "muted")
+        lbl_meta.setStyleSheet("font-size: 11px;")
+        info_col.addWidget(lbl_meta)
+        row_l.addLayout(info_col, 1)
+
+        chk_active = _ToggleSwitch("Active")
+        chk_active.setChecked(enabled)
+        chk_active.setToolTip("Apply this LoRA immediately on startup (uncheck to preload at scale 0.0)")
+        row_l.addWidget(chk_active)
+
+        lbl_sc = QLabel("Scale:")
+        row_l.addWidget(lbl_sc)
+
+        sp_scale = QDoubleSpinBox()
+        sp_scale.setRange(-2.0, 2.0)
+        sp_scale.setSingleStep(0.05)
+        sp_scale.setDecimals(2)
+        sp_scale.setValue(max(-2.0, min(2.0, float(scale))))
+        sp_scale.setMinimumWidth(108)
+        sp_scale.setFixedWidth(108)
+        row_l.addWidget(sp_scale)
+
+        def _sync_row() -> None:
+            is_loaded = chk_load.isChecked()
+            no_apply = self._chk_init_without_apply.isChecked()
+            chk_active.setEnabled(is_loaded and not no_apply)
+            sp_scale.setEnabled(is_loaded and not no_apply and chk_active.isChecked())
+
+        chk_load.toggled.connect(lambda _v: _sync_row())
+        chk_active.toggled.connect(lambda _v: _sync_row())
+        _sync_row()
+
+        # Insert before trailing stretch
+        insert_at = max(0, self._list_layout.count() - 1)
+        self._list_layout.insertWidget(insert_at, frame)
+        self._rows.append(
+            {
+                "key": key,
+                "path": path,
+                "compat": compat,
+                "chk_load": chk_load,
+                "chk_active": chk_active,
+                "sp_scale": sp_scale,
+                "sync": _sync_row,
+            }
+        )
+
+    def _sync_init_mode_enabled(self, _checked: bool) -> None:
+        for r in self._rows:
+            r["sync"]()
+
+    def _browse_lora_file(self) -> None:
+        start_dir = str(self._entry.path.parent)
+        loras_sub = self._entry.path.parent / "loras"
+        if loras_sub.is_dir():
+            start_dir = str(loras_sub)
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select LoRA adapter GGUF file(s)",
+            start_dir,
+            "GGUF LoRA Adapters (*.gguf);;All Files (*)",
+        )
+        for fp in files:
+            if fp:
+                self._add_adapter_row(Path(fp), loaded=True, enabled=True, scale=1.0)
+        self._sync_init_mode_enabled(self._chk_init_without_apply.isChecked())
+
+    def _preload_all_compatible(self) -> None:
+        for r in self._rows:
+            if r["compat"] and r["path"].is_file():
+                r["chk_load"].setChecked(True)
+                r["chk_active"].setChecked(False)
+        self._chk_init_without_apply.setChecked(True)
+
+    def _clear_all(self) -> None:
+        for r in self._rows:
+            r["chk_load"].setChecked(False)
+        self._chk_init_without_apply.setChecked(False)
+
+    def result_selection(self) -> Tuple[List[LoraAdapterSpec], bool]:
+        specs: List[LoraAdapterSpec] = []
+        for r in self._rows:
+            if not r["chk_load"].isChecked():
+                continue
+            specs.append(
+                LoraAdapterSpec(
+                    path=Path(r["path"]),
+                    scale=round(float(r["sp_scale"].value()), 4),
+                    enabled=bool(r["chk_active"].isChecked()),
+                )
+            )
+        return specs, bool(self._chk_init_without_apply.isChecked())
+
+
+class _LiveLoraDialog(QDialog):
+    """Non-blocking live /lora-adapters hot-swap controller for a running llama-server."""
+
+    _loaded_signal = pyqtSignal(object, str)
+    _applied_signal = pyqtSignal(object, str, float)
+
+    def __init__(
+        self,
+        record: Dict[str, Any],
+        on_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._record = record
+        self._on_updated = on_updated
+        self._base_url = str(record.get("client_base_url") or record.get("base_url") or "")
+        self._api_key = _extract_server_api_key(record.get("command") or [])
+        self._rows: List[Dict[str, Any]] = []
+
+        self.setWindowTitle(
+            f"Live LoRA Hot-Swap — #{record.get('id')} : {record.get('port')} ({_clean_model_name(str(record.get('model') or ''))})"
+        )
+        self.setModal(False)
+        self.resize(760, 460)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        self._lbl_status = QLabel("Querying /lora-adapters from running llama-server…")
+        self._lbl_status.setWordWrap(True)
+        root.addWidget(self._lbl_status)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._host = QWidget()
+        self._host_l = QVBoxLayout(self._host)
+        self._host_l.setContentsMargins(6, 6, 6, 6)
+        self._host_l.setSpacing(8)
+        self._host_l.addStretch(1)
+        self._scroll.setWidget(self._host)
+        root.addWidget(self._scroll, 1)
+
+        btn_row = QHBoxLayout()
+        self._btn_refresh = QPushButton("Refresh")
+        self._btn_refresh.clicked.connect(self._fetch_live)
+        btn_row.addWidget(self._btn_refresh)
+
+        self._btn_disable_all = QPushButton("Disable all (0.0)")
+        self._btn_disable_all.setEnabled(False)
+        self._btn_disable_all.clicked.connect(self._disable_all_live)
+        btn_row.addWidget(self._btn_disable_all)
+
+        btn_row.addStretch(1)
+
+        self._btn_apply = QPushButton("⚡ Apply live")
+        self._btn_apply.setEnabled(False)
+        self._btn_apply.clicked.connect(self._apply_live)
+        btn_row.addWidget(self._btn_apply)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.close)
+        btn_row.addWidget(btn_close)
+        root.addLayout(btn_row)
+
+        self._loaded_signal.connect(self._on_loaded)
+        self._applied_signal.connect(self._on_applied)
+        self._fetch_live()
+
+    def _clear_rows(self) -> None:
+        self._rows.clear()
+        while self._host_l.count() > 1:
+            item = self._host_l.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.deleteLater()
+
+    def _populate_rows(self, adapters: List[Dict[str, Any]]) -> None:
+        self._clear_rows()
+        if not adapters:
+            lbl = QLabel(
+                "No LoRA adapters are loaded on this server instance. "
+                "Select one or more LoRAs in Launch options before starting the server."
+            )
+            lbl.setWordWrap(True)
+            self._host_l.insertWidget(0, lbl)
+            self._btn_apply.setEnabled(False)
+            self._btn_disable_all.setEnabled(False)
+            return
+
+        for ad in adapters:
+            aid = int(ad.get("id", 0))
+            scale = float(ad.get("scale", 0.0))
+            active = abs(scale) > 1e-9
+            frame = QFrame()
+            frame.setFrameShape(QFrame.Shape.StyledPanel)
+            frame.setProperty("themeRole", "card")
+            rl = QHBoxLayout(frame)
+            rl.setContentsMargins(8, 6, 8, 6)
+            rl.setSpacing(8)
+
+            chk = _ToggleSwitch(f"#{aid}")
+            chk.setChecked(active)
+            rl.addWidget(chk)
+
+            lbl_name = QLabel(str(ad.get("filename") or ad.get("name") or f"adapter-{aid}"))
+            lbl_name.setToolTip(str(ad.get("path") or ""))
+            rl.addWidget(lbl_name, 1)
+
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 200)
+            slider.setValue(max(0, min(200, int(round(scale * 100)))))
+            slider.setFixedWidth(130)
+            rl.addWidget(slider)
+
+            spin = QDoubleSpinBox()
+            spin.setRange(-2.0, 2.0)
+            spin.setSingleStep(0.05)
+            spin.setDecimals(2)
+            spin.setValue(max(-2.0, min(2.0, scale if active else 1.0)))
+            spin.setMinimumWidth(108)
+            spin.setFixedWidth(108)
+            rl.addWidget(spin)
+
+            def _make_sync(c: QCheckBox, sl: QSlider, sp: QDoubleSpinBox) -> None:
+                def _on_chk(checked: bool) -> None:
+                    sl.setEnabled(checked)
+                    sp.setEnabled(checked)
+                    if checked and abs(sp.value()) < 1e-6:
+                        sp.setValue(1.0)
+
+                def _on_sl(val: int) -> None:
+                    sp.blockSignals(True)
+                    sp.setValue(val / 100.0)
+                    sp.blockSignals(False)
+
+                def _on_sp(val: float) -> None:
+                    sl.blockSignals(True)
+                    sl.setValue(max(0, min(200, int(round(val * 100)))))
+                    sl.blockSignals(False)
+
+                c.toggled.connect(_on_chk)
+                sl.valueChanged.connect(_on_sl)
+                sp.valueChanged.connect(_on_sp)
+                _on_chk(c.isChecked())
+
+            _make_sync(chk, slider, spin)
+            self._host_l.insertWidget(max(0, self._host_l.count() - 1), frame)
+            self._rows.append({"id": aid, "chk": chk, "spin": spin, "adapter": ad})
+
+        self._btn_apply.setEnabled(True)
+        self._btn_disable_all.setEnabled(True)
+
+    def _fetch_live(self) -> None:
+        self._lbl_status.setText("Refreshing /lora-adapters…")
+        self._btn_refresh.setEnabled(False)
+        url, key = self._base_url, self._api_key
+
+        def _worker() -> None:
+            try:
+                adapters = _http_get_lora_adapters(url, api_key=key, timeout=4.0)
+                self._loaded_signal.emit(adapters, "")
+            except Exception as exc:
+                self._loaded_signal.emit(None, str(exc))
+
+        threading.Thread(target=_worker, name="AutoTunerLoraGet", daemon=True).start()
+
+    def _on_loaded(self, adapters: object, err: str) -> None:
+        self._btn_refresh.setEnabled(True)
+        if err or not isinstance(adapters, list):
+            self._lbl_status.setText(f"Could not read /lora-adapters: {err or 'invalid response'}")
+            self._btn_apply.setEnabled(False)
+            self._btn_disable_all.setEnabled(False)
+            return
+        self._populate_rows(adapters)
+        active_n = sum(1 for a in adapters if a.get("active"))
+        self._lbl_status.setText(
+            f"Loaded: {len(adapters)} LoRA adapter(s) · Active: {active_n}  ({self._base_url}/lora-adapters)"
+        )
+        if self._on_updated is not None:
+            self._on_updated(adapters)
+
+    def _send_scales(self, scales: List[Dict[str, Any]]) -> None:
+        self._btn_apply.setEnabled(False)
+        self._btn_disable_all.setEnabled(False)
+        self._lbl_status.setText("Applying LoRA scales live…")
+        url, key = self._base_url, self._api_key
+        t0 = time.monotonic()
+
+        def _worker() -> None:
+            try:
+                refreshed = _http_post_lora_adapters(url, scales, api_key=key, timeout=6.0)
+                self._applied_signal.emit(refreshed, "", (time.monotonic() - t0) * 1000.0)
+            except Exception as exc:
+                self._applied_signal.emit(None, str(exc), (time.monotonic() - t0) * 1000.0)
+
+        threading.Thread(target=_worker, name="AutoTunerLoraPost", daemon=True).start()
+
+    def _apply_live(self) -> None:
+        scales = [
+            {
+                "id": r["id"],
+                "scale": round(float(r["spin"].value()), 4) if r["chk"].isChecked() else 0.0,
+            }
+            for r in self._rows
+        ]
+        self._send_scales(scales)
+
+    def _disable_all_live(self) -> None:
+        scales = [{"id": r["id"], "scale": 0.0} for r in self._rows]
+        self._send_scales(scales)
+
+    def _on_applied(self, adapters: object, err: str, elapsed_ms: float) -> None:
+        if err or not isinstance(adapters, list):
+            self._btn_apply.setEnabled(bool(self._rows))
+            self._btn_disable_all.setEnabled(bool(self._rows))
+            self._lbl_status.setText(f"Live LoRA update failed: {err or 'unknown error'}")
+            return
+        self._populate_rows(adapters)
+        active_n = sum(1 for a in adapters if a.get("active"))
+        self._lbl_status.setText(
+            f"✓ Applied live in {elapsed_ms:.0f} ms (no model reload) — {active_n}/{len(adapters)} active."
+        )
+        if self._on_updated is not None:
+            self._on_updated(adapters)
 
 
 # ---------------------------------------------------------------------------
@@ -5221,6 +5807,10 @@ def _control_api_catalogue(
 
         exp_info = model_expert_override_info(entry)
         idx_info = model_indexer_top_k_info(entry)
+        avail_loras = tuple(
+            lora_metadata_summary(Path(lp))
+            for lp in (getattr(entry, "lora_candidates", None) or [])
+        )
         models.append(
             ApiModel(
                 id=model_id,
@@ -5244,6 +5834,7 @@ def _control_api_catalogue(
                 expert_used_count_overridable=bool(exp_info["overridable"]),
                 indexer_top_k_default=int(idx_info["default"] or 0),
                 indexer_kpool=int(idx_info["kpool"] or 0) if idx_info["supported"] else 0,
+                available_loras=avail_loras,
             )
         )
     return models
@@ -11047,6 +11638,31 @@ class MainWindow(QMainWindow):
         self._ple_row.setVisible(False)
         ol.addWidget(self._ple_row)
 
+        # ── Multi-LoRA adapter selector (--lora / --lora-init-without-apply) ──
+        self._lora_row = QWidget()
+        _lora_l = QHBoxLayout(self._lora_row)
+        _lora_l.setContentsMargins(0, 0, 0, 0)
+        _lora_l.setSpacing(6)
+        _lora_l.addWidget(QLabel("LoRA:"))
+        self._lbl_lora_summary = QLabel("None")
+        self._lbl_lora_summary.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self._btn_lora_config = QPushButton("Configure…")
+        self._btn_lora_config.setFixedHeight(26)
+        lora_tip = _setting_tooltip(
+            "Configures one or more LoRA adapters (--lora) and optional live hot-swap preloading for this model.",
+            "Selects GGUF LoRA adapters from the model folder, loras/ subfolder, or any custom path with per-adapter scale. "
+            "Enabling --lora-init-without-apply preloads adapters at scale 0.0 so they can be toggled or rescaled live via /lora-adapters without reloading the model.",
+        )
+        self._lora_row.setToolTip(lora_tip)
+        self._lbl_lora_summary.setToolTip(lora_tip)
+        self._btn_lora_config.setToolTip(lora_tip)
+        self._btn_lora_config.clicked.connect(self._open_lora_config_dialog)
+        _lora_l.addWidget(self._lbl_lora_summary, 1)
+        _lora_l.addWidget(self._btn_lora_config)
+        ol.addWidget(self._lora_row)
+
         self._chk_mmproj_cpu = _ToggleSwitch("Keep mmproj in RAM (--no-mmproj-offload)")
         self._chk_mmproj_cpu.setToolTip(
             _setting_tooltip(
@@ -11317,7 +11933,23 @@ class MainWindow(QMainWindow):
                 "does not stop or restart any server.",
             )
         )
+        self._server_combo.currentIndexChanged.connect(
+            lambda _i: self._update_live_lora_button()
+        )
         bl.addWidget(self._server_combo)
+
+        self._btn_live_lora = QPushButton("⚡ LoRAs…")
+        self._btn_live_lora.setFixedHeight(32)
+        self._btn_live_lora.setEnabled(False)
+        self._btn_live_lora.setToolTip(
+            _setting_tooltip(
+                "Hot-swaps and scales preloaded LoRA adapters on the selected running server without reloading the model.",
+                "Queries GET /lora-adapters on the running llama-server and applies scale or enable/disable changes immediately via POST /lora-adapters. "
+                "Only adapters loaded at startup (--lora / --lora-init-without-apply) can be toggled live.",
+            )
+        )
+        self._btn_live_lora.clicked.connect(self._open_live_lora_dialog)
+        bl.addWidget(self._btn_live_lora)
 
         self._btn_toggle_log = QPushButton("▾ Log")
         self._btn_toggle_log.setFixedHeight(32)
@@ -11591,6 +12223,7 @@ class MainWindow(QMainWindow):
                 get_settings_callback=self._control_get_settings_from_http,
                 update_settings_callback=self._control_update_settings_from_http,
                 reset_settings_callback=self._control_reset_settings_from_http,
+                lora_updated_callback=self._on_control_lora_updated,
             )
             self._control_api = api
             self._refresh_control_api_catalogue()
@@ -11974,6 +12607,7 @@ class MainWindow(QMainWindow):
                 )
                 eff = apply_expert_values(casc or base, saved_snap["values"])
 
+        self._apply_persisted_lora_selection(entry)
         persisted_ov = app_settings.get_model_overrides(entry.name)
         launch_opts = {
             "thinking": bool(
@@ -11983,6 +12617,8 @@ class MainWindow(QMainWindow):
             "prompt_cache": bool(persisted_ov.get("prompt_cache", True)),
             "prompt_cache_ram_mib": int(app_settings.get_prompt_cache_ram_mib()),
             "mmproj_cpu": bool(persisted_ov.get("mmproj_cpu", False)),
+            "lora_adapters": [a.to_dict() for a in (entry.lora_adapters or [])],
+            "lora_init_without_apply": bool(entry.lora_init_without_apply),
         }
         binary = self._active_llama_binary()
         caps = probe_runtime_capabilities(binary)
@@ -12060,6 +12696,10 @@ class MainWindow(QMainWindow):
                 "moe_cache_gpu_supported": (not caps.probed) or bool(caps.supports_moe_cache_mib),
                 "moe_cache_host_supported": bool(caps.probed and caps.supports_moe_cache_host_mib),
                 "q2_kv_supported": bool(caps.probed and caps.supports_q2_kv),
+                "available_loras": [
+                    lora_metadata_summary(Path(lp))
+                    for lp in (getattr(entry, "lora_candidates", None) or [])
+                ],
             },
             "command_preview": cmd_preview,
         }
@@ -12140,7 +12780,15 @@ class MainWindow(QMainWindow):
             "profile_slot", "mode", "values", "launch_options", "reset",
             "restart", "apply_if_active", "timeout_s",
         }
-        launch_keys = {"thinking", "ngram", "prompt_cache", "prompt_cache_ram_mib", "mmproj_cpu"}
+        launch_keys = {
+            "thinking",
+            "ngram",
+            "prompt_cache",
+            "prompt_cache_ram_mib",
+            "mmproj_cpu",
+            "lora_adapters",
+            "lora_init_without_apply",
+        }
         val_updates: Dict[str, object] = {}
         launch_updates: Dict[str, object] = {}
         for k, v in patch.items():
@@ -12429,6 +13077,13 @@ class MainWindow(QMainWindow):
                 values[k] = bool(caps.probed and caps.supports_reasoning_budget_min)
 
         # Persist launch-level toggles if supplied
+        lora_sel_changed = (
+            "lora_adapters" in launch_updates
+            or "lora_init_without_apply" in launch_updates
+        )
+        cur_lora_sel = app_settings.get_lora_selection(entry.name)
+        new_lora_adapters = list(cur_lora_sel.get("adapters") or [])
+        new_lora_init = bool(cur_lora_sel.get("init_without_apply", False))
         for lk, lv in launch_updates.items():
             if lk == "prompt_cache_ram_mib":
                 iv = _req_int(lk, lv, -1, 65536)
@@ -12439,10 +13094,52 @@ class MainWindow(QMainWindow):
                     self._sp_prompt_cache_mib.blockSignals(False)
                     if hasattr(self, "_row_prompt_cache_mib"):
                         self._row_prompt_cache_mib.sync_from_spin()
+            elif lk == "lora_adapters":
+                if lv is None:
+                    new_lora_adapters = []
+                elif isinstance(lv, list):
+                    resolved_items: List[Dict[str, Any]] = []
+                    cand_by_name = {
+                        Path(lp).name.lower(): str(lp)
+                        for lp in (getattr(entry, "folder_loras", None) or [])
+                    }
+                    for raw_item in lv:
+                        if isinstance(raw_item, str):
+                            p_str = cand_by_name.get(raw_item.strip().lower(), raw_item.strip())
+                            resolved_items.append({"path": p_str, "scale": 1.0, "enabled": True})
+                        elif isinstance(raw_item, dict):
+                            raw_p = str(raw_item.get("path") or raw_item.get("filename") or raw_item.get("name") or "").strip()
+                            if not raw_p:
+                                raise ControlApiError(
+                                    "Each lora_adapters item must include 'path' or 'filename'.",
+                                    status=400, code="invalid_request", backend_untouched=True,
+                                )
+                            p_str = cand_by_name.get(raw_p.lower(), raw_p)
+                            sc = _req_float("lora scale", raw_item.get("scale", 1.0), -10.0, 10.0)
+                            en = _req_bool("lora enabled", raw_item.get("enabled", True))
+                            resolved_items.append({"path": p_str, "scale": sc, "enabled": en})
+                        else:
+                            raise ControlApiError(
+                                "lora_adapters items must be path strings or objects.",
+                                status=400, code="invalid_request", backend_untouched=True,
+                            )
+                    new_lora_adapters = resolved_items
+                else:
+                    raise ControlApiError(
+                        "lora_adapters must be a list.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+            elif lk == "lora_init_without_apply":
+                new_lora_init = _req_bool(lk, lv)
             else:
                 bv = _req_bool(lk, lv)
                 app_settings.set_model_override(entry.name, lk, bv)
                 self._option_overrides.setdefault(entry.name, {})[lk] = bv
+        if lora_sel_changed:
+            app_settings.set_lora_selection(
+                entry.name, new_lora_adapters, init_without_apply=new_lora_init
+            )
+            self._apply_persisted_lora_selection(entry)
 
         drafter_key = self._control_drafter_key_for_entry(entry)
         cur_slot = str(patch.get("profile_slot") or current_resp["profile_slot"] or app_settings.PROFILE_AUTO)
@@ -12940,6 +13637,21 @@ class MainWindow(QMainWindow):
             "build_info": probe_binary_build_info(binary) if binary else None,
         }
 
+        engram_quant: Optional[str] = None
+        engram_source: Optional[str] = None
+        engram_file: Optional[str] = None
+        if entry is not None:
+            try:
+                engram_quant, engram_source, engram_file = engram_quant_info(entry)
+            except Exception:
+                pass
+        live_loras = record.get("live_lora_adapters")
+        if not isinstance(live_loras, list):
+            live_loras = record.get("configured_loras") or []
+        ple_path = _command_value(command, "--ple", "--shard")
+        if ple_path is None and entry is not None and getattr(entry, "ple_shard", None) is not None:
+            ple_path = str(entry.ple_shard)
+
         model: Dict[str, object] = {
             "id": str(record.get("control_model_id") or "") or None,
             "name": str(record.get("model") or "") or None,
@@ -12951,6 +13663,11 @@ class MainWindow(QMainWindow):
             "architecture": None,
             "draft_model_path": _command_value(command, "-md", "--model-draft"),
             "mmproj_path": _command_value(command, "--mmproj"),
+            "ple_shard_path": ple_path,
+            "engram_quant": engram_quant,
+            "engram_source": engram_source,
+            "engram_file": engram_file,
+            "lora_adapters": [dict(a) for a in live_loras if isinstance(a, dict)],
             "profile": str(record.get("profile_name") or "") or None,
             "profile_file": str(record.get("profile_file") or "") or None,
         }
@@ -12980,6 +13697,15 @@ class MainWindow(QMainWindow):
             "flash_attention": _command_value(command, "-fa", "--flash-attn"),
             "spec_type": _command_value(command, "--spec-type"),
             "draft_n_max": None,
+            "draft_n_min": None,
+            "draft_ngl": None,
+            "draft_p_min": None,
+            "ple_shard": ple_path,
+            "lora_adapters": [dict(a) for a in live_loras if isinstance(a, dict)],
+            "lora_init_without_apply": bool(
+                "--lora-init-without-apply" in command
+                or record.get("lora_init_without_apply", False)
+            ),
             "main_gpu": None,
             "tensor_split": None,
             "parallel": None,
@@ -12992,7 +13718,9 @@ class MainWindow(QMainWindow):
             "port": record.get("port"),
         }
         for key, flags in (
-            ("draft_n_max", ("--spec-draft-n-max",)),
+            ("draft_n_max", ("--spec-draft-n-max", "--draft-max")),
+            ("draft_n_min", ("--spec-draft-n-min", "--draft-min")),
+            ("draft_ngl", ("--spec-draft-ngl", "-ngld", "--gpu-layers-draft")),
             ("parallel", ("-np", "--parallel")),
         ):
             raw = _command_value(command, *flags)
@@ -13001,6 +13729,12 @@ class MainWindow(QMainWindow):
                     launch[key] = int(raw)
                 except ValueError:
                     launch[key] = raw
+        raw_p_min = _command_value(command, "--spec-draft-p-min", "--draft-p-min")
+        if raw_p_min is not None:
+            try:
+                launch["draft_p_min"] = float(raw_p_min)
+            except ValueError:
+                launch["draft_p_min"] = raw_p_min
         if cfg is not None:
             try:
                 _vals = self._values_dict_from_cfg(cfg)
@@ -15548,6 +16282,7 @@ class MainWindow(QMainWindow):
         self._populate_draft_combo(entry, ov)
         self._populate_mmproj_combo(entry, ov)
         self._populate_ple_combo(entry)
+        self._populate_lora_row(entry)
 
         # This option is meaningful only while a projector is selected.
         mmproj_cpu_state = ov.get("mmproj_cpu", False)
@@ -15773,6 +16508,158 @@ class MainWindow(QMainWindow):
             apply_ple_shard_selection(entry, None)
         self._ple_row.setVisible(True)
         self._cb_ple.blockSignals(False)
+
+    @staticmethod
+    def _apply_persisted_lora_selection(entry: ModelEntry) -> None:
+        """Hydrate ``entry.lora_adapters`` and ``entry.lora_init_without_apply`` from settings."""
+        sel = app_settings.get_lora_selection(entry.name)
+        raw_list = sel.get("adapters") or []
+        folder_by_name = {
+            Path(lp).name.lower(): Path(lp)
+            for lp in (getattr(entry, "folder_loras", None) or [])
+        }
+        specs: List[LoraAdapterSpec] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            raw_path = str(item.get("path") or "").strip()
+            if not raw_path:
+                continue
+            p = Path(raw_path)
+            if not p.is_absolute():
+                p = folder_by_name.get(p.name.lower(), entry.path.parent / p)
+            specs.append(
+                LoraAdapterSpec(
+                    path=p,
+                    scale=float(item.get("scale", 1.0)),
+                    enabled=bool(item.get("enabled", True)),
+                )
+            )
+        entry.lora_adapters = specs
+        entry.lora_init_without_apply = bool(sel.get("init_without_apply", False))
+
+    def _populate_lora_row(self, entry: ModelEntry) -> None:
+        """Hydrate persisted LoRA selection for *entry* and update the summary badge."""
+        self._apply_persisted_lora_selection(entry)
+        self._refresh_lora_summary_label(entry)
+
+    def _refresh_lora_summary_label(self, entry: Optional[ModelEntry]) -> None:
+        lbl = getattr(self, "_lbl_lora_summary", None)
+        if lbl is None:
+            return
+        if entry is None:
+            lbl.setText("None")
+            return
+        specs = list(getattr(entry, "lora_adapters", None) or [])
+        avail = len(getattr(entry, "lora_candidates", None) or [])
+        if not specs:
+            lbl.setText(f"None ({avail} compatible)" if avail else "None")
+            return
+        if entry.lora_init_without_apply:
+            lbl.setText(f"{len(specs)} preloaded (hot-swap, scale 0.0)")
+            return
+        active = [s for s in specs if s.is_active]
+        if len(active) == 1 and len(specs) == 1:
+            s = active[0]
+            lbl.setText(f"{s.path.name} @ {s.scale:.2f}")
+        elif active:
+            names = ", ".join(f"{s.path.stem}@{s.scale:g}" for s in active[:2])
+            if len(active) > 2:
+                names += f" +{len(active) - 2}"
+            lbl.setText(f"{len(specs)} loaded · {len(active)} active ({names})")
+        else:
+            lbl.setText(f"{len(specs)} preloaded (0 active, hot-swap ready)")
+
+    def _open_lora_config_dialog(self) -> None:
+        entry = self._current_entry
+        if entry is None:
+            return
+        dlg = _LoraConfigDialog(
+            entry,
+            list(getattr(entry, "lora_adapters", None) or []),
+            bool(getattr(entry, "lora_init_without_apply", False)),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        specs, init_no_apply = dlg.result_selection()
+        entry.lora_adapters = specs
+        entry.lora_init_without_apply = init_no_apply
+        app_settings.set_lora_selection(
+            entry.name,
+            [
+                {"path": str(s.path), "scale": s.scale, "enabled": s.enabled}
+                for s in specs
+            ],
+            init_without_apply=init_no_apply,
+        )
+        self._refresh_lora_summary_label(entry)
+        self._refresh_config_preview()
+
+    def _selected_server_record(self) -> Optional[Dict[str, Any]]:
+        combo = getattr(self, "_server_combo", None)
+        if combo is None or combo.count() == 0:
+            return None
+        sid = combo.currentData()
+        for r in self._servers:
+            if r.get("id") == sid:
+                return r
+        return self._servers[-1] if self._servers else None
+
+    @staticmethod
+    def _record_has_loras(record: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(record, dict):
+            return False
+        if record.get("live_lora_adapters") or record.get("configured_loras"):
+            return True
+        cmd = record.get("command") or []
+        return any(str(tok) in ("--lora", "--lora-scaled") for tok in cmd)
+
+    def _update_live_lora_button(self) -> None:
+        btn = getattr(self, "_btn_live_lora", None)
+        if btn is None:
+            return
+        rec = self._selected_server_record()
+        has_loras = self._record_has_loras(rec)
+        ready = bool(rec and rec.get("ready"))
+        btn.setEnabled(bool(ready and has_loras))
+        if ready and has_loras and rec is not None:
+            live = rec.get("live_lora_adapters")
+            if isinstance(live, list) and live:
+                active_n = sum(1 for a in live if a.get("active"))
+                btn.setText(f"⚡ LoRAs ({active_n}/{len(live)})")
+                return
+            btn.setText("⚡ LoRAs…")
+        else:
+            btn.setText("⚡ LoRAs…")
+
+    def _open_live_lora_dialog(self) -> None:
+        rec = self._selected_server_record()
+        if not rec or not rec.get("ready"):
+            return
+
+        def _on_updated(adapters: List[Dict[str, Any]]) -> None:
+            rec["live_lora_adapters"] = [dict(a) for a in adapters]
+            if self._control_api is not None and rec is getattr(
+                self, "_control_api_record", None
+            ):
+                self._control_api._sync_live_loras_into_detail(adapters)
+            self._update_live_lora_button()
+            self._refresh_server_combo()
+
+        dlg = _LiveLoraDialog(rec, on_updated=_on_updated, parent=self)
+        dlg.show()
+
+    def _on_control_lora_updated(self, adapters: List[Dict[str, Any]]) -> None:
+        """Called from the Control API HTTP thread when POST /api/v1/lora-adapters runs."""
+        def _apply_on_gui() -> None:
+            rec = getattr(self, "_control_api_record", None)
+            if isinstance(rec, dict):
+                rec["live_lora_adapters"] = [dict(a) for a in adapters]
+            self._update_live_lora_button()
+            self._refresh_server_combo()
+
+        QTimer.singleShot(0, _apply_on_gui)
 
     def _populate_draft_combo(self, entry: ModelEntry, ov: dict) -> None:
         """Fill the always-on draft dropdown from ``entry.folder_drafts``.
@@ -16399,6 +17286,19 @@ class MainWindow(QMainWindow):
         ple_shard = getattr(entry, "ple_shard", None)
         if ple_shard is not None:
             lines.append(f"PLE     : {ple_shard.name}  [--ple]")
+        lora_specs = list(getattr(entry, "lora_adapters", None) or [])
+        if lora_specs:
+            if entry.lora_init_without_apply:
+                names = ", ".join(s.path.name for s in lora_specs[:3])
+                if len(lora_specs) > 3:
+                    names += f" (+{len(lora_specs) - 3})"
+                lines.append(f"LoRA    : {names}  [preloaded 0.0, --lora-init-without-apply]")
+            else:
+                parts = [
+                    f"{s.path.name}@{s.scale:g}" if s.enabled else f"{s.path.name}[preloaded 0.0]"
+                    for s in lora_specs
+                ]
+                lines.append(f"LoRA    : {', '.join(parts)}")
         if (cfg.env_overrides or {}).get("GGML_CUDA_DISABLE_GRAPHS"):
             lines.append("HIP Grph: Off (GGML_CUDA_DISABLE_GRAPHS=1)")
         if use_ngram:
@@ -16714,6 +17614,30 @@ class MainWindow(QMainWindow):
                     "active": True,
                     "label": f"🧩 PLE (--ple) · {ple_shard.name}",
                     "tooltip": f"External PLE/n-gram shard loaded via --ple: {ple_shard}",
+                }
+            )
+        lora_specs = list(getattr(entry, "lora_adapters", None) or [])
+        if lora_specs:
+            active_loras = [
+                s for s in lora_specs if (not entry.lora_init_without_apply) and s.is_active
+            ]
+            chip_lbl = (
+                f"🎛 LoRA · {len(lora_specs)} preloaded (hot-swap)"
+                if entry.lora_init_without_apply or not active_loras
+                else (
+                    f"🎛 LoRA · {active_loras[0].path.stem}@{active_loras[0].scale:g}"
+                    if len(lora_specs) == 1
+                    else f"🎛 LoRA · {len(active_loras)}/{len(lora_specs)} active"
+                )
+            )
+            feature_chips.append(
+                {
+                    "active": bool(active_loras),
+                    "label": chip_lbl,
+                    "tooltip": "\n".join(
+                        f"{s.path.name} (scale={0.0 if (entry.lora_init_without_apply or not s.enabled) else s.scale:g})"
+                        for s in lora_specs
+                    ),
                 }
             )
         if (cfg.env_overrides or {}).get("GGML_CUDA_DISABLE_GRAPHS"):
@@ -20438,6 +21362,18 @@ class MainWindow(QMainWindow):
                 "Refresh the model list in AutoTuner.",
             )
             return None
+        self._apply_persisted_lora_selection(entry)
+        missing_loras = [
+            s.path for s in (getattr(entry, "lora_adapters", None) or []) if not Path(s.path).is_file()
+        ]
+        if missing_loras:
+            missing_desc = ", ".join(str(p) for p in missing_loras[:3])
+            launch_warning(
+                "LoRA adapter file not found on disk",
+                f"Selected LoRA adapter no longer exists on disk: {missing_desc}. "
+                "Update the LoRA configuration in Launch options.",
+            )
+            return None
         if entry.mmproj is not None and not Path(entry.mmproj).is_file():
             self._log(
                 f"[Warning] Paired mmproj file no longer exists on disk: {entry.mmproj}; "
@@ -20935,6 +21871,13 @@ class MainWindow(QMainWindow):
         # Register the new server. `_server`/`_server_base_url` always point
         # at the MOST RECENT launch so the existing status/health code keeps
         # working unchanged; the registry holds every live instance.
+        _lora_specs_launch = list(getattr(entry, "lora_adapters", None) or [])
+        _lora_init_launch = bool(getattr(entry, "lora_init_without_apply", False))
+        _, _startup_lora_scales, _lora_uses_init = resolve_lora_launch_plan(
+            _lora_specs_launch,
+            init_without_apply=_lora_init_launch,
+            prefer_post_start_scales=True,
+        )
         record = {
             "proc": proc,
             "id": self._next_server_id,
@@ -20945,6 +21888,20 @@ class MainWindow(QMainWindow):
             "model": entry.name,
             "alias": alias,
             "command": list(cmd),
+            "configured_loras": [
+                {
+                    "id": idx,
+                    "path": str(s.path),
+                    "filename": s.path.name,
+                    "name": s.path.stem,
+                    "scale": 0.0 if _lora_init_launch else s.effective_scale,
+                    "active": (not _lora_init_launch) and s.is_active,
+                }
+                for idx, s in enumerate(_lora_specs_launch)
+            ],
+            "lora_init_without_apply": bool(_lora_init_launch or _lora_uses_init),
+            "startup_lora_scales": list(_startup_lora_scales),
+            "live_lora_adapters": None,
             "llama_build": probe_binary_build_number(cmd[0]),
             "gpu": getattr(self, "_last_pinned_gpu", None),
             "gpu_index": cfg.main_gpu,
@@ -20955,6 +21912,7 @@ class MainWindow(QMainWindow):
                 + float(cfg.vision_vram_gb)
                 + float(cfg.draft_vram_gb)
                 + float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
+                + float(getattr(cfg, "lora_vram_gb", 0.0) or 0.0)
                 + float(cfg.runtime_vram_overhead_gb)
                 + float(getattr(cfg, "compute_vram_gb", 0.0) or 0.0)
                 + float(cfg.batch_vram_overhead_gb)
@@ -21254,6 +22212,10 @@ class MainWindow(QMainWindow):
             slots_summary = r.get("slots_summary")
             if slots_summary:
                 label += f"  slots {slots_summary}"
+            live_loras = r.get("live_lora_adapters")
+            if isinstance(live_loras, list) and live_loras:
+                active_l = sum(1 for a in live_loras if a.get("active"))
+                label += f"  LoRA {active_l}/{len(live_loras)}"
             if gpu:
                 label += f"  [{gpu}]"
             combo.addItem(label, r.get("id"))
@@ -21268,6 +22230,7 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(combo.count() - 1)
         combo.blockSignals(False)
         self._update_benchmark_button()
+        self._update_live_lora_button()
 
     def _toggle_log_panel(self) -> None:
         """Fully retract or restore the bottom info panel in one click."""
@@ -21400,6 +22363,9 @@ class MainWindow(QMainWindow):
                     "token": self._probe_token(record),
                     "url": str(health_base_url),
                     "verify_models": record is self._ocr_server_record,
+                    "has_loras": self._record_has_loras(record),
+                    "startup_lora_scales": list(record.get("startup_lora_scales") or []),
+                    "api_key": _extract_server_api_key(record.get("command") or []),
                 }
             )
 
@@ -21461,6 +22427,19 @@ class MainWindow(QMainWindow):
         if not ready:
             return
         record["ready"] = True
+        live_loras = result.get("live_lora_adapters")
+        if isinstance(live_loras, list):
+            record["live_lora_adapters"] = live_loras
+            active_l = [a for a in live_loras if a.get("active")]
+            self._log(
+                f"[AutoTuner] LoRA adapters ready: {len(active_l)}/{len(live_loras)} active "
+                f"({record.get('base_url')}/lora-adapters)"
+            )
+        elif result.get("lora_apply_error"):
+            self._log(
+                f"[AutoTuner] Warning: could not sync /lora-adapters on startup: "
+                f"{result.get('lora_apply_error')}"
+            )
         proc = record.get("proc")
         pid = proc.proc.pid if proc is not None and proc.proc else "?"
         self._log(
@@ -21472,6 +22451,7 @@ class MainWindow(QMainWindow):
                 f"{record.get('base_url')}/slots"
             )
         self._refresh_server_combo()  # flip the …→✓ marker in the list
+        self._update_live_lora_button()
         if record is self._servers[-1]:
             self._server_ready = True
             self._status.showMessage(

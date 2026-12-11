@@ -264,14 +264,16 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
             ggml_types: Set[int] = set()
             ple_tensor_dims: Optional[List[int]] = None
             ple_tensor_type: Optional[int] = None
+            lora_tensor_count = 0
+            lora_rank: Optional[int] = None
+            lora_tensor_type: Optional[int] = None
             try:
                 for _ in range(n_tensors):
                     tname_len = struct.unpack("<Q", f.read(8))[0]
                     tname = f.read(tname_len).decode("utf-8", errors="replace")
                     n_dims = struct.unpack("<I", f.read(4))[0]
-                    # Dimensions are only unpacked for read-lazy PLE/engram
-                    # tables (for exact cross-quant shape verification); for
-                    # ordinary tensors we skip straight to type and offset.
+                    # Dimensions are unpacked for read-lazy PLE/engram tables
+                    # (cross-quant shape checks) and for LoRA A tensors (rank).
                     raw_dims = f.read(8 * n_dims)
                     ggml_type = struct.unpack("<I", f.read(4))[0]
                     if len(ggml_types) < 64:
@@ -282,6 +284,22 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
                     if tl in _READ_LAZY_TENSOR_NAMES and len(raw_dims) == 8 * n_dims:
                         ple_tensor_dims = list(struct.unpack(f"<{n_dims}Q", raw_dims))
                         ple_tensor_type = int(ggml_type)
+                    if tl.endswith(".lora_a") or tl.endswith(".lora_b"):
+                        lora_tensor_count += 1
+                        if lora_tensor_type is None:
+                            lora_tensor_type = int(ggml_type)
+                        if (
+                            lora_rank is None
+                            and tl.endswith(".lora_a")
+                            and n_dims >= 2
+                            and len(raw_dims) == 8 * n_dims
+                        ):
+                            ldims = struct.unpack(f"<{n_dims}Q", raw_dims)
+                            # llama.cpp stores 2D lora_a as (in_dim, rank) and
+                            # 3D MoE lora_a as (in_dim, rank, n_experts).
+                            cand_rank = int(ldims[1])
+                            if cand_rank > 0:
+                                lora_rank = cand_rank
                     if not tname.startswith("blk.") and len(root_tensors) < 512:
                         root_tensors.append(tname)
                     # DSpark uses the DFlash architecture plus an additional
@@ -349,6 +367,12 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
                 md["__ple_tensor_dims__"] = ple_tensor_dims
             if ple_tensor_type is not None:
                 md["__ple_tensor_type__"] = ple_tensor_type
+            if lora_tensor_count > 0:
+                md["__lora_tensors__"] = lora_tensor_count
+            if lora_rank is not None:
+                md["__lora_rank__"] = lora_rank
+            if lora_tensor_type is not None:
+                md["__lora_tensor_type__"] = lora_tensor_type
 
             if scan_complete and tensor_offsets:
                 try:
@@ -399,7 +423,8 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
 # Schema 6 adds MoE expert spans and input/tied-output storage accounting.
 # Schema 7 adds the lowest block index (MTP-only head detection).
 # Schema 8 adds __ple_tensor_dims__ and __ple_tensor_type__ for PLE/engram shard checks.
-_METADATA_CACHE_SCHEMA = 8
+# Schema 9 adds __lora_tensors__, __lora_rank__, and __lora_tensor_type__ for LoRA adapters.
+_METADATA_CACHE_SCHEMA = 9
 _METADATA_CACHE_MAX_ENTRIES = 2048
 _METADATA_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _METADATA_CACHE_LOCK = threading.RLock()
@@ -1571,6 +1596,8 @@ _PLE_SHARD_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _PLE_SIDECAR_SUBDIRS = frozenset({"ngram", "ngrams", "engram", "engrams", "ple"})
+_LORA_SIDECAR_SUBDIRS = frozenset({"lora", "loras", "adapter", "adapters"})
+_LORA_FILENAME_RE = re.compile(r"(?:^|[-_.\s])lora(?:[-_.\s]|$)", re.IGNORECASE)
 
 # Common ggml_type ids for readable PLE/engram precision badges and fallback ranking.
 _GGML_PLE_TYPE_NAMES: Dict[int, str] = {
@@ -1987,6 +2014,212 @@ def apply_ple_shard_selection(
         entry.metadata.pop("__read_lazy_tensor_bytes__", None)
 
 
+# ---------------------------------------------------------------------------
+# LoRA adapter detection, metadata inspection & compatibility ranking
+
+
+def metadata_is_lora_adapter(metadata: Dict[str, Any]) -> bool:
+    """True when GGUF metadata describes a llama.cpp LoRA adapter (not a model or control vector)."""
+    if not metadata:
+        return False
+    adapter_type = str(metadata.get("adapter.type", "") or "").strip().lower()
+    if adapter_type == "control_vector":
+        return False
+    general_type = str(metadata.get("general.type", "") or "").strip().lower()
+    if general_type == "adapter" and adapter_type == "lora":
+        return True
+    try:
+        lora_tensors = int(metadata.get("__lora_tensors__", 0) or 0)
+    except (TypeError, ValueError):
+        lora_tensors = 0
+    if lora_tensors > 0 and general_type != "model":
+        return True
+    if metadata.get("adapter.lora.alpha") is not None and general_type != "model":
+        return True
+    return False
+
+
+def _is_lora_filename(filename: str, parent_name: str = "") -> bool:
+    """Filename/folder fallback used ONLY when ``read_metadata=False``."""
+    if not filename.lower().endswith(".gguf"):
+        return False
+    if parent_name and parent_name.lower() in _LORA_SIDECAR_SUBDIRS:
+        return True
+    return bool(_LORA_FILENAME_RE.search(Path(filename).stem))
+
+
+def lora_metadata_summary(
+    path: Path, metadata: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Return a JSON-safe summary dict for a LoRA GGUF file."""
+    md = metadata if metadata is not None else read_gguf_metadata(path)
+    try:
+        size_bytes = path.stat().st_size
+    except OSError:
+        size_bytes = 0
+    alpha_val: Optional[float] = None
+    raw_alpha = md.get("adapter.lora.alpha")
+    if raw_alpha is not None:
+        try:
+            alpha_val = float(raw_alpha)
+        except (TypeError, ValueError):
+            alpha_val = None
+    rank_val: Optional[int] = None
+    raw_rank = md.get("__lora_rank__")
+    if raw_rank is not None:
+        try:
+            rank_val = int(raw_rank)
+        except (TypeError, ValueError):
+            rank_val = None
+    dtype_label = ""
+    raw_dtype = md.get("__lora_tensor_type__")
+    if raw_dtype is not None:
+        try:
+            dtype_label = _GGML_PLE_TYPE_NAMES.get(int(raw_dtype), "")
+        except (TypeError, ValueError):
+            dtype_label = ""
+    try:
+        tensor_count = int(md.get("__lora_tensors__", 0) or 0)
+    except (TypeError, ValueError):
+        tensor_count = 0
+    return {
+        "path": str(path),
+        "filename": path.name,
+        "name": str(md.get("general.name") or path.stem),
+        "architecture": str(md.get("general.architecture") or ""),
+        "base_model": str(md.get("general.base_model.0.name") or ""),
+        "alpha": alpha_val,
+        "rank": rank_val,
+        "dtype": dtype_label or None,
+        "tensor_count": tensor_count,
+        "size_bytes": size_bytes,
+    }
+
+
+def _lora_dir_rank(model_path: Path, cand: Path) -> int:
+    """Prefer LoRAs in the model's own folder or its ``loras/`` subfolder over parent folders."""
+    if cand.parent == model_path.parent:
+        return 0
+    if cand.parent.parent == model_path.parent and cand.parent.name.lower() in _LORA_SIDECAR_SUBDIRS:
+        return 0
+    if (
+        cand.parent.parent == model_path.parent.parent
+        and cand.parent.name.lower() in _LORA_SIDECAR_SUBDIRS
+    ):
+        return 1
+    if cand.parent == model_path.parent.parent:
+        return 1
+    return 2
+
+
+def is_lora_compatible(
+    model_path: Path,
+    model_md: Dict[str, Any],
+    cand: Path,
+    cand_md: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True when *cand* is a compatible LoRA adapter for *model_path*."""
+    if cand_md and not metadata_is_lora_adapter(cand_md):
+        return False
+    model_arch = str((model_md or {}).get("general.architecture", "") or "").strip().lower()
+    cand_arch = str((cand_md or {}).get("general.architecture", "") or "").strip().lower()
+    if model_arch and cand_arch and model_arch != cand_arch:
+        return False
+    if _size_labels_conflict(model_path.name, cand.name):
+        return False
+    base_name = str((cand_md or {}).get("general.base_model.0.name", "") or "").strip()
+    if base_name:
+        norm_base = re.sub(r"[\s/\\]+", "-", base_name)
+        if _size_labels_conflict(model_path.name, norm_base):
+            return False
+    if model_arch and cand_arch and model_arch == cand_arch:
+        return True
+    # Fallback when architecture metadata is missing: require filename/base affinity
+    model_stem = _canonical_sep(_strip_quant_keep_variant(model_path.name))
+    cand_stem = _canonical_sep(cand.stem)
+    if model_stem and cand_stem:
+        cp = _common_prefix_len(model_stem, cand_stem)
+        if cp >= min(len(model_stem), len(cand_stem), 5):
+            return True
+    if base_name:
+        base_stem = _canonical_sep(base_name)
+        if model_stem and base_stem and _common_prefix_len(model_stem, base_stem) >= 5:
+            return True
+    return False
+
+
+def _find_lora_candidates(
+    model_path: Path,
+    model_md: Dict[str, Any],
+    candidates: List[Path],
+    metadata_by_path: Dict[Path, Dict[str, Any]],
+) -> List[Path]:
+    """Return LoRA adapters compatible with *model_path*, ordered best-first."""
+    if not candidates:
+        return []
+    model_stem = _canonical_sep(_strip_quant_keep_variant(model_path.name))
+    scored: List[Tuple[int, int, int, str, Path]] = []
+    for cand in candidates:
+        cand_md = metadata_by_path.get(cand, {})
+        if not is_lora_compatible(model_path, model_md, cand, cand_md):
+            continue
+        cand_stem = _canonical_sep(cand.stem)
+        cp = _common_prefix_len(model_stem, cand_stem) if (model_stem and cand_stem) else 0
+        prefix_ok = 0 if cp >= 5 else 1
+        scored.append((_lora_dir_rank(model_path, cand), prefix_ok, -cp, cand.name.lower(), cand))
+    scored.sort(key=lambda item: item[:4])
+    return [item[4] for item in scored]
+
+
+def engram_quant_info(
+    entry: "ModelEntry",
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return ``(quant_label, source, filename)`` for a model's engram/PLE table.
+
+    ``source`` is ``"external"`` when an external ``--ple`` shard is attached,
+    ``"embedded"`` when the model carries its own ``per_layer_token_embd.weight``,
+    or ``None`` when the model does not use an engram/PLE table.
+    """
+    ple = getattr(entry, "ple_shard", None)
+    if ple is not None:
+        ple_md = read_gguf_metadata(ple)
+        q = ple_tensor_type_label(ple_md, ple) or None
+        return (q, "external", ple.name)
+    md = entry.metadata or {}
+    base_lazy = int(getattr(entry, "base_read_lazy_bytes", None) or entry.read_lazy_size_bytes or 0)
+    if base_lazy > 0 or "__ple_tensor_type__" in md:
+        q = ple_tensor_type_label(md) or None
+        return (q, "embedded", entry.path.name)
+    return (None, None, None)
+
+
+@dataclass
+class LoraAdapterSpec:
+    """One configured LoRA adapter attached to a ModelEntry."""
+
+    path: Path
+    scale: float = 1.0
+    enabled: bool = True
+
+    @property
+    def effective_scale(self) -> float:
+        return float(self.scale) if self.enabled else 0.0
+
+    @property
+    def is_active(self) -> bool:
+        return self.enabled and abs(float(self.scale)) > 1e-9
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "filename": self.path.name,
+            "scale": round(float(self.scale), 4),
+            "enabled": bool(self.enabled),
+            "effective_scale": round(self.effective_scale, 4),
+            "active": self.is_active,
+        }
+
+
 def _coerce_positive_int(value: Any) -> bool:
     try:
         return int(value) > 0
@@ -2042,6 +2275,28 @@ class ModelEntry:
     folder_ple_shards: List[Path] = field(default_factory=list)
     base_size_bytes: Optional[int] = None
     base_read_lazy_bytes: Optional[int] = None
+    # Configured LoRA adapters to pass via --lora (empty by default).
+    # ``lora_candidates`` holds compatible discovered LoRAs; ``folder_loras``
+    # holds all local/family-folder LoRAs (including potentially incompatible
+    # ones so users can still experiment with a warning badge).
+    lora_adapters: List[LoraAdapterSpec] = field(default_factory=list)
+    lora_init_without_apply: bool = False
+    lora_candidates: List[Path] = field(default_factory=list)
+    folder_loras: List[Path] = field(default_factory=list)
+
+    @property
+    def active_lora_adapters(self) -> List[LoraAdapterSpec]:
+        return [a for a in self.lora_adapters if a.is_active]
+
+    @property
+    def lora_total_bytes(self) -> int:
+        total = 0
+        for a in self.lora_adapters:
+            try:
+                total += a.path.stat().st_size
+            except OSError:
+                pass
+        return total
 
     @property
     def size_gb(self) -> float:
@@ -2953,6 +3208,7 @@ def scan_models(
     # real targets in the same folder can bind them in phase 2.
     single_meta: List[Tuple[Path, int, Dict[str, Any]]] = []
     ple_shards: List[Path] = []
+    lora_files: List[Path] = []
     for m in sorted(single_models):
         size = file_sizes.get(m)
         if size is None:
@@ -2968,6 +3224,13 @@ def scan_models(
             if m not in drafts:
                 drafts.append(m)
             continue
+        if (md and metadata_is_lora_adapter(md)) or (
+            not read_metadata and _is_lora_filename(m.name, m.parent.name)
+        ):
+            # LoRA adapter GGUF — never list as a standalone model; attach via --lora.
+            if m not in lora_files:
+                lora_files.append(m)
+            continue
         if (md and metadata_is_ple_only_shard(md)) or (
             not read_metadata and _is_ple_shard_filename(m.name)
         ):
@@ -2978,13 +3241,19 @@ def scan_models(
         single_meta.append((m, size, md))
 
     # Reclassify orphan split shards that hold ONLY ``per_layer_token_embd.weight``
-    # (e.g. a shared renamed part 2 like ``Qwen4-35B-A3B-engram-Q8_0-00002-of-00002.gguf``
-    # with no matching part 1) out of ``split_parts`` and into ``ple_shards``.
+    # or LoRA adapters out of ``split_parts``.
     for split_key, parts_dict in list(split_parts.items()):
         if len(parts_dict) != 1:
             continue
         sole_shard = next(iter(parts_dict.values()))
         sole_md = metadata_by_path.get(sole_shard, {}) if read_metadata else {}
+        if (sole_md and metadata_is_lora_adapter(sole_md)) or (
+            not read_metadata and _is_lora_filename(sole_shard.name, sole_shard.parent.name)
+        ):
+            split_parts.pop(split_key, None)
+            if sole_shard not in lora_files:
+                lora_files.append(sole_shard)
+            continue
         if (sole_md and metadata_is_ple_only_shard(sole_md)) or (
             not read_metadata and _is_ple_shard_filename(sole_shard.name)
         ):
@@ -3075,6 +3344,27 @@ def scan_models(
                     out.append(cand)
         return out
 
+    # Index LoRA adapters by parent directory AND grandparent when placed in
+    # ``lora/``, ``loras/``, ``adapter/``, or ``adapters/`` subfolders.
+    lora_by_parent: Dict[str, List[Path]] = {}
+    for lp in sorted(lora_files, key=lambda x: x.name.lower()):
+        lora_by_parent.setdefault(str(lp.parent), []).append(lp)
+        if lp.parent.name.lower() in _LORA_SIDECAR_SUBDIRS:
+            lora_by_parent.setdefault(str(lp.parent.parent), []).append(lp)
+
+    def _local_lora_pool(model_dir: Path) -> List[Path]:
+        seen_l: Set[Path] = set()
+        out_l: List[Path] = []
+        search_dirs = [model_dir]
+        if model_dir != root and model_dir.parent != model_dir:
+            search_dirs.append(model_dir.parent)
+        for d in search_dirs:
+            for cand in lora_by_parent.get(str(d), ()):
+                if cand not in seen_l:
+                    seen_l.add(cand)
+                    out_l.append(cand)
+        return out_l
+
     # Phase 2: build entries for the genuine models, pairing against the
     # (now complete) draft pool. The draft index is built here because phase
     # 1 may have moved standalone drafters into `drafts`.
@@ -3084,6 +3374,12 @@ def scan_models(
         local_mmprojs = list(mmproj_by_parent.get(parent, []))
         local_drafts = list(draft_by_parent.get(parent, []))
         local_ples = _local_ple_pool(m.parent)
+        local_loras = _local_lora_pool(m.parent)
+        compat_loras = (
+            _find_lora_candidates(m, md, local_loras, metadata_by_path)
+            if read_metadata
+            else list(local_loras)
+        )
         all_compat_ples = (
             _find_ple_candidates(
                 m, md, local_ples, metadata_by_path, allow_override=True
@@ -3119,6 +3415,8 @@ def scan_models(
             folder_ple_shards=local_ples,
             base_size_bytes=size,
             base_read_lazy_bytes=min(base_lazy, size) if size else base_lazy,
+            lora_candidates=compat_loras,
+            folder_loras=local_loras,
         )
         if paired_ple is not None:
             apply_ple_shard_selection(
@@ -3205,6 +3503,12 @@ def scan_models(
         local_mmprojs = list(mmproj_by_parent.get(parent, []))
         local_drafts = list(draft_by_parent.get(parent, []))
         local_ples = _local_ple_pool(part1.parent)
+        local_loras = _local_lora_pool(part1.parent)
+        compat_loras = (
+            _find_lora_candidates(pairing_path, md, local_loras, metadata_by_path)
+            if read_metadata
+            else list(local_loras)
+        )
         all_compat_ples = (
             _find_ple_candidates(
                 pairing_path, md, local_ples, metadata_by_path, allow_override=True
@@ -3240,6 +3544,8 @@ def scan_models(
             folder_ple_shards=local_ples,
             base_size_bytes=total_size,
             base_read_lazy_bytes=min(base_lazy, total_size) if total_size else base_lazy,
+            lora_candidates=compat_loras,
+            folder_loras=local_loras,
         )
         if paired_ple is not None:
             apply_ple_shard_selection(

@@ -3647,6 +3647,104 @@ def set_ple_selection(model_name: str, filename: Optional[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Per-model LoRA adapter selection & hot-swap preload settings.
+#
+# Schema:
+#   "lora_selection": {
+#       "<model_name>": {
+#           "adapters": [
+#               {"path": "I:\\models\\...\\foo-lora.gguf", "scale": 1.0, "enabled": true}
+#           ],
+#           "init_without_apply": false
+#       }
+#   }
+
+_LORA_SCALE_MIN = -10.0
+_LORA_SCALE_MAX = 10.0
+
+
+def _normalise_lora_entries(raw_adapters: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_adapters, list):
+        return []
+    seen: set = set()
+    cleaned: List[Dict[str, Any]] = []
+    for item in raw_adapters:
+        if isinstance(item, str):
+            raw_path = item.strip()
+            scale = 1.0
+            enabled = True
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path") or "").strip()
+            try:
+                scale = float(item.get("scale", 1.0))
+            except (TypeError, ValueError):
+                scale = 1.0
+            if not (scale == scale):  # NaN guard
+                scale = 1.0
+            scale = max(_LORA_SCALE_MIN, min(_LORA_SCALE_MAX, scale))
+            enabled = bool(item.get("enabled", True))
+        else:
+            continue
+        if not raw_path:
+            continue
+        key = raw_path.lower() if os.name == "nt" else raw_path
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(
+            {
+                "path": raw_path,
+                "scale": round(scale, 4),
+                "enabled": enabled,
+            }
+        )
+    return cleaned
+
+
+def get_lora_selection(model_name: str) -> Dict[str, Any]:
+    """Return the persisted LoRA adapter config for *model_name*."""
+    empty: Dict[str, Any] = {"adapters": [], "init_without_apply": False}
+    if not model_name:
+        return empty
+    bucket = _read_settings_shared().get("lora_selection")
+    if not isinstance(bucket, dict):
+        return empty
+    entry = bucket.get(model_name)
+    if not isinstance(entry, dict):
+        return empty
+    return {
+        "adapters": _normalise_lora_entries(entry.get("adapters")),
+        "init_without_apply": bool(entry.get("init_without_apply", False)),
+    }
+
+
+@_settings_mutation
+def set_lora_selection(
+    model_name: str,
+    adapters: Optional[List[Dict[str, Any]]],
+    *,
+    init_without_apply: bool = False,
+) -> None:
+    """Persist (or clear) the per-model LoRA adapters and preload mode."""
+    if not model_name:
+        return
+    s = load_settings()
+    bucket = s.get("lora_selection")
+    if not isinstance(bucket, dict):
+        bucket = {}
+    cleaned = _normalise_lora_entries(adapters or [])
+    if not cleaned and not init_without_apply:
+        bucket.pop(model_name, None)
+    else:
+        bucket[model_name] = {
+            "adapters": cleaned,
+            "init_without_apply": bool(init_without_apply),
+        }
+    s["lora_selection"] = bucket
+    save_settings(s)
+
+
+# ---------------------------------------------------------------------------
 # Global font size
 #
 # The A+/A- toolbar buttons should affect the whole UI, not just the
