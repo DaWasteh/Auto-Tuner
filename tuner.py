@@ -3202,10 +3202,11 @@ def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
     ):
         return (
             f"{model.name} is shard 1 of {split_count} and is missing its "
-            f"per-layer n-gram embedding shard (e.g. '*-ngram-BF16.gguf' / "
-            f"'*-ngram-Q8_0.gguf' or '*-00002-of-{split_count:05d}.gguf'). "
-            "Place the n-gram GGUF in the same folder (or an 'ngram/' subfolder) "
-            "and rescan."
+            f"per-layer n-gram/engram embedding shard (e.g. '*-engram-Q8_0.gguf' / "
+            f"'*-ngram-BF16.gguf' / '*-ngram-Q8_0.gguf' or "
+            f"'*-00002-of-{split_count:05d}.gguf'). "
+            "Place the shared engram/n-gram GGUF in the same folder (or an "
+            "'engram/' / 'ngram/' subfolder) and rescan."
         )
     return ""
 

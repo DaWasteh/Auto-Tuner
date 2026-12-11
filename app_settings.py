@@ -23,6 +23,10 @@ Public API:
     set_splitter_state(name, str)
     get_mmproj_selection(model_name) -> Optional[str]  # chosen projector filename
     set_mmproj_selection(model_name, filename)
+    get_draft_selection(model_name) -> Optional[str]   # chosen draft filename
+    set_draft_selection(model_name, filename)
+    get_ple_selection(model_name) -> Optional[str]     # chosen PLE/engram shard filename
+    set_ple_selection(model_name, filename)
     get_font_size()        -> Optional[int]
     set_font_size(int)
     get_model_view_mode()  -> str
@@ -3586,6 +3590,59 @@ def set_draft_selection(model_name: str, filename: Optional[str]) -> None:
     else:
         bucket[model_name] = str(filename)
     s["draft_selection"] = bucket
+    save_settings(s)
+
+
+# ---------------------------------------------------------------------------
+# Per-model PLE / engram / n-gram table shard selection.
+#
+# Mirrors mmproj_selection / draft_selection. Models such as Qwen4-35B-A3B
+# share a single ~21 GB per_layer_token_embd.weight table across quants via
+# llama.cpp's ``--ple`` flag (b12233+, PR #31185). The scanner auto-pairs a
+# shared ``*-engram*.gguf`` / ``*-ngram*.gguf`` shard whenever shard 2 is
+# omitted, and the GUI dropdown also lets the user override a lower-precision
+# embedded table (e.g. IQ4_NL -> Q8_0) or explicitly stay on built-in/shard 2.
+#
+# Schema:
+#   "ple_selection": {
+#       "<model_name>": "Qwen4-35B-A3B-engram-Q8_0.gguf" | "<builtin>" | "<none>"
+#   }
+
+PLE_BUILTIN_SENTINEL = "<builtin>"
+PLE_NONE_SENTINEL = "<none>"
+
+
+def get_ple_selection(model_name: str) -> Optional[str]:
+    """Return the remembered external PLE/engram shard filename for *model_name*.
+
+    Returns ``"<builtin>"`` when the user explicitly chose the model's built-in
+    or local shard-2 table, ``"<none>"`` when no external shard was chosen, the
+    chosen filename for an explicit ``--ple`` shard, or ``None`` when there is
+    no stored preference (caller uses the scanner's auto pick).
+    """
+    if not model_name:
+        return None
+    bucket = _read_settings_shared().get("ple_selection")
+    if not isinstance(bucket, dict):
+        return None
+    val = bucket.get(model_name)
+    return val if isinstance(val, str) and val else None
+
+
+@_settings_mutation
+def set_ple_selection(model_name: str, filename: Optional[str]) -> None:
+    """Persist (or clear) the chosen PLE/engram shard filename for *model_name*."""
+    if not model_name:
+        return
+    s = load_settings()
+    bucket = s.get("ple_selection")
+    if not isinstance(bucket, dict):
+        bucket = {}
+    if not filename:
+        bucket.pop(model_name, None)
+    else:
+        bucket[model_name] = str(filename)
+    s["ple_selection"] = bucket
     save_settings(s)
 
 

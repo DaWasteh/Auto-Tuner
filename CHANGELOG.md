@@ -3,6 +3,22 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.7.8 — Cross-Quant Shared Engram / n-gram (`--ple`) Table Reuse, Contextual GUI Engram Selector & Cyber Embedded-PLE Accounting Fix
+
+- **Cross-quant shared engram / n-gram (`--ple`) table discovery & reuse (`scanner.py`, `tuner.py`, `scan models/scan_lazarus.py`, `settings/qwen4.yaml`, all 9 language packs):**
+  - Verified byte-for-byte (SHA-256 `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e`) across `Qwen4-35B-A3B` quantizers (Unsloth `UD-Q6_K_XL` / `UD-Q8_K_XL`, ISTA-DASLab `GSQ-RCO-IQ3_S`, and `Cyber-IQ4_XS` cosine `0.9972`) that part 2 (`21.76 GB`, `20.27 GiB`) contains exclusively `per_layer_token_embd.weight` (`[128, 160003584]`, `Q8_0`) and is completely interchangeable across all quants of the same model family via `--ple` (`llama.cpp b12233+`, PR `#31185`), saving ~20.3 GiB per additional quant without file duplication.
+  - Extended `scanner.py` (`_METADATA_CACHE_SCHEMA = 8`, `__ple_tensor_dims__`, `__ple_tensor_type__`, `_PLE_SHARD_FILENAME_RE`, `_PLE_SHARD_PREFIX_RE`) to recognize canonical `*-engram-*.gguf` / `*-engram.gguf` / `*-ngram-*.gguf` / `*-ple-*.gguf`, prefix forms (`engram-*.gguf`), and orphan numbered `*-00002-of-00002.gguf` PLE-only shards — across flat folders, `engram/` / `ngram/` / `ple/` subfolders, and immediate parent family folders (for per-quantizer subdirectories).
+  - Replaced rigid `split.tensors.count` equality with exact `qwen4exp.cpp`-aligned tensor-shape validation (`ne[0] == embedding_length_per_layer_input`, `ne[1] >= max(head_offsets + head_vocab_sizes)` with converter alignment padding such as `160,003,086 → 160,003,584`), enabling seamless sharing across MTP (912-tensor) and non-MTP (882-tensor) checkpoints as well as 3+-part BF16 splits (`00001` + `00002` + shared `--ple`). Refined precision ranking (`BF16 > F16 > F32 > Q8_0 > Q6_K > Q5 > IQ4/Q4`, falling back to `__ple_tensor_type__` for precision-less filenames).
+  - Fixed misnamed single-file models with embedded PLE tables (e.g. `Qwen4-35B-A3B-Cyber-IQ4_XS-00001-of-00002.gguf`, which has no `split.count` and embeds a `10.73 GiB` `IQ4_NL` table) so a copied sibling `00002-of-00002.gguf` is never double-counted into `size_bytes` / `read_lazy_size_bytes` (`29.70 GiB` actual vs. `49.96 GiB` previously).
+  - Updated `scan models/scan_lazarus.py` to skip standalone `engram` / `ngram` / `ple` helper shards cleanly.
+- **Contextual GUI `engram:` selector & per-model persistence (`qt_launcher.py`, `app_settings.py`, `scanner.py`):**
+  - Added `app_settings.get_ple_selection()` / `set_ple_selection()` (`PLE_BUILTIN_SENTINEL` / `PLE_NONE_SENTINEL`) and `scanner.apply_ple_shard_selection()` for exact, drift-free `size_bytes` and `read_lazy_size_bytes` recalculation when switching tables.
+  - Added a contextual `engram:` dropdown in the GUI (hidden for non-PLE models) that auto-selects a compatible shared table when shard 2 is omitted, and lets users optionally override a lower-precision embedded table (e.g. upgrading `Qwen4-35B-A3B-Cyber-IQ4_XS` from embedded `IQ4_NL` to shared `Q8_0` or `BF16` via `--ple`) with immediate preview & memory-bar updates across Dark and Light themes; honored in headless/Control-API launches too.
+- **Live `llama-server b13171` verification, test suite & `dist/AutoTuner.exe` (`tests/test_v578_engram_ple.py`):**
+  - Live-verified end-to-end on `b13171` Vulkan with a single shared `Qwen4-35B-A3B-engram-Q8_0.gguf` across `GSQ-RCO-IQ3_S-00001`, `UD-Q6_K_XL-00001`, `Cyber-IQ4_XS-00001` standalone (`IQ4_NL`), and `Cyber-IQ4_XS-00001` overridden to `Q8_0` (`tensor 'per_layer_token_embd.weight' overridden by ...`).
+  - Added `tests/test_v578_engram_ple.py` (`8` new test suites), updated all 9 built-in language packs (`609` strings each), and rebuilt `dist/AutoTuner.exe` to `v5.7.8`.
+- [Validation](docs/v5.7.8-validation.md) · [Release Notes](docs/v5.7.8-release-notes.md).
+
 ### v5.7.7 — Kolibri-1.1 / Bienenelfe 1.1 Custom Fork & `--parallel 1`, Nanbeige 4.3 Looped KV Fix, MiniCPM5-15B DSpark Tuning, Parallel Control API Probing, Upgraded Lazarus Scanner & `llama.cpp b13145` Audit
 
 - **Kolibri-1.1 / Bienenelfe 1.1 support & Windows build recipes (`tuner.py`, `tuner.pyi`, `building llama.cpp/`, `settings/bienenelfe.yaml`):**

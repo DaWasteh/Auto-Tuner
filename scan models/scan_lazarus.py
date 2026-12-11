@@ -70,8 +70,21 @@ from gguf import GGUFReader, GGUFValueType, quants
 # ---------------------------------------------------------------------------
 
 SKIP_ARCHS = {"clip", "dflash", "gemma4-assistant", "modern-bert", "gemma-embedding2"}
-SKIP_PREFIXES = ("mmproj-", "mtp-", "dflash-", "dflash2-", "dspark-", "eagle3-")
-SKIP_HELPER_RE = re.compile(r"(?:^|[-_.])(mmproj|dflash2?|dspark|eagle3)(?:[-_.]|\.gguf$)", re.IGNORECASE)
+SKIP_PREFIXES = (
+    "mmproj-",
+    "mtp-",
+    "dflash-",
+    "dflash2-",
+    "dspark-",
+    "eagle3-",
+    "engram-",
+    "ngram-",
+    "ple-",
+)
+SKIP_HELPER_RE = re.compile(
+    r"(?:^|[-_.])(mmproj|dflash2?|dspark|eagle3|engram|ngram|ple)(?:[-_.]|\.gguf$)",
+    re.IGNORECASE,
+)
 SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 TEMPLATE_SUSPICIOUS_RE = re.compile(

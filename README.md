@@ -980,7 +980,7 @@ matches. See `settings/_default.yaml`.
 | `ergo.yaml` | Amazon Ergo 1.1T-A55B MoE (hybrid SWA-512 + NoPE global every 4th layer, 1M); b12938+ | `ergo` (authoritative) |
 | `clef-omni.yaml` | Cloudflare Clef-Omni 30B-A3B MoE multimodal decision model (`/v1/systemone`, text + image + audio); b12920+ | `clef-omni` (authoritative) |
 | `olala.yaml` | OVHaiLLM Olala v1.0 mini 7A1B Mamba-3 MIMO + TPA MoE, 32K (parser b12935+); gated on `attention.tpa_rank` (PR #33432 open) | `olala` (authoritative) |
-| `qwen4.yaml` | Alibaba Qwen4 (`Qwen4-35B-A3B` 40-layer hybrid Gated DeltaNet + QSA MoE with ~20.5B PLE/engram table, embedded `draft-mtp` enabled, external `--ple` n-gram shard auto-pairing, temporary ROCm/HIP `GGML_CUDA_DISABLE_GRAPHS=1` workaround, 1M native context, dense `n_expert=0` ready); b12969+ / v1.1.1 (PR #33626) | filename (`qwen4exp`, `tokenizer.ggml.pre=qwen4`) |
+| `qwen4.yaml` | Alibaba Qwen4 (`Qwen4-35B-A3B` 40-layer hybrid Gated DeltaNet + QSA MoE with ~20.5B PLE/engram table, embedded `draft-mtp` enabled, cross-quant shared `--ple` engram/n-gram table auto-pairing & GUI override selector, temporary ROCm/HIP `GGML_CUDA_DISABLE_GRAPHS=1` workaround, 1M native context, dense `n_expert=0` ready); b12969+ / v1.1.1 (PR #33626) | filename (`qwen4exp`, `tokenizer.ggml.pre=qwen4`) |
 | `ling-3_2.yaml` | InclusionAI Ling 3.2 Flash (560B-A25B), Ling 3.2 Air (127B), Ling 3.1 Flash & LingSante 3.1 Flash (`bailingmoe3` multimodal KDA+MLA MoE, 256K native / 1M YaRN 4x, MTP); b11156+ (PR #29151) | filename (`bailingmoe3`) |
 | `ernie-5_5.yaml` | Baidu ERNIE 5.5 Flash (280B-A14B hybrid HCA+MLA-DSA MoE, 1M, ECHO MTP/DSpark); gated on `ernie5_5` marker (PR #33875 open) | `ernie5_5` (authoritative) |
 | `medgemma-2.yaml` | Google MedGemma 2 (E4B & 26B-A4B) and CellGemma (E4B) medical/bio Gemma 4 checkpoints (temp 1.0 across chat & coding, `--samplers temperature;top_p;top_k`) | filename (`gemma4`) |
@@ -1130,13 +1130,19 @@ Kolibri-1.1 PR #32891 fork):
 - **Nanbeige 4.3 looped KV-cache expansion (`v5.7.7`):** `scanner.metadata_loop_params()`
   expands `nanbeige.num_loops >= 2` (`22 → 44` logical KV layers on `Nanbeige4.3-3B`),
   fixing 2× KV underestimation at 524k context and enabling safe multi-GPU placement.
-- **External PLE / n-gram shard auto-pairing (`v5.7.6`):** `scanner.py` detects
-  standalone `per_layer_token_embd.weight` GGUFs (e.g. ISTA-DASLab's
-  `Qwen4-35B-A3B-ngram-Q8_0.gguf` / `-BF16.gguf`, flat or under `ngram/`), hides
-  them from the standalone model list, folds their size into `read_lazy_size_bytes`,
-  and emits `--ple <path>` automatically (`llama.cpp b12233+`, PR `#31185`) without
-  renaming or duplicating files (live-verified on `b13075`–`b13145` Vulkan & HIP with
-  embedded `draft-mtp`: `91.0–95.5%` draft acceptance).
+- **External PLE / engram / n-gram shared table reuse (`v5.7.6`–`v5.7.8`):** `scanner.py`
+  detects standalone `per_layer_token_embd.weight` GGUFs (`*-engram-Q8_0.gguf`,
+  `*-engram-BF16.gguf`, `*-engram-IQ4_NL.gguf`, `*-ngram-*.gguf`, prefix
+  `engram-*.gguf`, or orphan `*-00002-of-00002.gguf` — flat, inside `engram/` /
+  `ngram/` / `ple/` subfolders, or in the parent family directory), validates
+  exact tensor dimensions (including converter row padding, supporting MTP/non-MTP
+  and 3+-part BF16 splits), hides them from the standalone model list, folds their
+  exact size into `read_lazy_size_bytes`, and emits `--ple <path>` automatically
+  (`llama.cpp b12233+`, PR `#31185`) across all quants of the same model family
+  without duplicating the ~21 GB table. A contextual GUI `engram:` dropdown also
+  lets users optionally override a lower-precision embedded table (e.g. upgrading
+  `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
+  per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
 - **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.7.7`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
   GPU builds (verified through `b13145` to eliminate random `amdhip64_7.dll+0x11897f`
@@ -1166,7 +1172,8 @@ Kolibri-1.1 PR #32891 fork):
     `krafton-ai/llama.cpp` marker.
   - Legacy `SenseNova-Loop` v1 GGUFs (`sensenova_loop.mhc.*`) and pre-MTP PR
     `#32200` `raon1nano` builds on `*_MTP.gguf` are caught cleanly pre-launch.
-  - See [v5.7.7 validation](docs/v5.7.7-validation.md),
+  - See [v5.7.8 validation](docs/v5.7.8-validation.md),
+    [v5.7.7 validation](docs/v5.7.7-validation.md),
     [b13145 audit](docs/llama-b13145-audit.md), and
     [CHANGELOG.md](CHANGELOG.md) for earlier audits.
 
@@ -1176,7 +1183,7 @@ Kolibri-1.1 PR #32891 fork):
 | `-ctk/-ctv f16/bf16/f8_e4m3/q8_0/q5_0/q5_1/q4_0/q4_1/iq4_nl` | ✅ All in the Expert dropdown (`f8_e4m3` b12274+ HIP/CUDA; Auto defaults to `q8_0`) |
 | `--fit off` | ✅ Always emitted so llama.cpp's own auto-fit pass doesn't override AutoTuner's plan |
 | `--lazy-mode on` / `-lzm` | ✅ Explicit for giant architecture-marked row tables (`qwen4exp`/Gemma 4); translates to `--tensor-read-lazy` on legacy builds |
-| `--ple` / `--shard` | ✅ b12233+: auto-paired & emitted via `--ple` for standalone PLE/n-gram table shards (e.g. ISTA-DASLab GSQ-RCO), plus repeatable Extra CLI aliases |
+| `--ple` / `--shard` | ✅ b12233+: cross-quant auto-pairing & GUI `engram:` selector for shared standalone engram/n-gram/PLE table shards (e.g. `Qwen4-35B-A3B-engram-Q8_0.gguf`), plus repeatable Extra CLI aliases |
 | `--perf` | ✅ Explicitly enabled for throughput timings; append `--no-perf` to silence |
 | `--metrics` | ✅ Prometheus endpoint `GET /metrics`, including speculative draft/accept counters |
 | `--slots` / `--no-slots` | ✅ Emitted explicitly so the Expert toggle remains authoritative |

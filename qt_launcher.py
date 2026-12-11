@@ -129,6 +129,10 @@ from scanner import (
     metadata_cache_stats,
     is_mmproj_compatible,
     is_draft_compatible,
+    is_ple_compatible,
+    apply_ple_shard_selection,
+    ple_tensor_type_label,
+    _model_declares_read_lazy_table,
 )
 from settings_loader import load_profiles, match_profile, ModelProfile
 from tuner import (
@@ -11013,6 +11017,36 @@ class MainWindow(QMainWindow):
         self._draft_row.setVisible(True)
         ol.addWidget(self._draft_row)
 
+        # ── engram / PLE (per-layer n-gram table) selector ──────────────
+        # Shown only for models whose architecture uses a per-layer embedding /
+        # engram table (e.g. Qwen4-35B-A3B, Gemma 4, DeepSeek-V4.1) when at
+        # least one external shard is present. Auto-pairs a shared family shard
+        # via --ple whenever shard 2 is omitted, and lets users override an
+        # embedded lower-precision table (e.g. IQ4_NL -> Q8_0) without copying
+        # the ~21 GB table per quant.
+        self._ple_row = QWidget()
+        _ple_l = QHBoxLayout(self._ple_row)
+        _ple_l.setContentsMargins(0, 0, 0, 0)
+        _ple_l.setSpacing(4)
+        _ple_l.addWidget(QLabel("engram:"))
+        self._cb_ple = QComboBox()
+        ple_tip = _setting_tooltip(
+            "Chooses an external engram or n-gram (PLE) embedding table shared "
+            "across quants of the same model family.",
+            "Lists standalone per_layer_token_embd.weight GGUF shards in the "
+            "model folder, engram/ngram/ple subfolders, or parent family folder. "
+            "AutoTuner automatically pairs a compatible shared table via --ple "
+            "(llama.cpp b12233+) when shard 2 is omitted, and also allows "
+            "overriding a lower-precision embedded table. The choice is "
+            "remembered per model.",
+        )
+        self._cb_ple.setToolTip(ple_tip)
+        self._ple_row.setToolTip(ple_tip)
+        self._cb_ple.currentIndexChanged.connect(self._on_ple_combo_changed)
+        _ple_l.addWidget(self._cb_ple, 1)
+        self._ple_row.setVisible(False)
+        ol.addWidget(self._ple_row)
+
         self._chk_mmproj_cpu = _ToggleSwitch("Keep mmproj in RAM (--no-mmproj-offload)")
         self._chk_mmproj_cpu.setToolTip(
             _setting_tooltip(
@@ -15508,10 +15542,12 @@ class MainWindow(QMainWindow):
         cached = self._option_overrides.get(entry.name, {})
         ov = {**persisted, **cached}
 
-        # Resolve both dropdowns before any dependent controls. The chosen
-        # entries themselves now replace the former Vision and Draft checkboxes.
+        # Resolve all sidecar dropdowns before any dependent controls. The
+        # chosen entries replace the former Vision and Draft checkboxes, and
+        # the engram/PLE dropdown updates entry.ple_shard + size/lazy budgets.
         self._populate_draft_combo(entry, ov)
         self._populate_mmproj_combo(entry, ov)
+        self._populate_ple_combo(entry)
 
         # This option is meaningful only while a projector is selected.
         mmproj_cpu_state = ov.get("mmproj_cpu", False)
@@ -15629,6 +15665,114 @@ class MainWindow(QMainWindow):
         entry.mmproj = Path(sel) if sel else None
         self._mmproj_row.setVisible(True)
         self._cb_mmproj.blockSignals(False)
+
+    def _populate_ple_combo(self, entry: ModelEntry) -> None:
+        """Fill the contextual engram/PLE dropdown from ``entry.folder_ple_shards``.
+
+        Shown only for models that declare a per-layer embedding / engram table
+        when at least one external shard is present (same folder, ``engram/`` /
+        ``ngram/`` / ``ple/`` subfolder, or immediate parent family folder).
+        Remembers the per-model choice and updates ``entry.ple_shard``,
+        ``entry.size_bytes``, and ``__read_lazy_tensor_bytes__`` atomically via
+        :func:`apply_ple_shard_selection`.
+        """
+        md = entry.metadata or {}
+        declares_ple = _model_declares_read_lazy_table(md) or entry.ple_shard is not None
+        folder = list(getattr(entry, "folder_ple_shards", []) or [])
+        if entry.ple_shard is not None and entry.ple_shard not in folder:
+            folder.insert(0, entry.ple_shard)
+        if not declares_ple or (not folder and entry.ple_shard is None):
+            self._ple_row.setVisible(False)
+            return
+
+        if entry.base_size_bytes is None:
+            entry.base_size_bytes = entry.size_bytes
+        if entry.base_read_lazy_bytes is None:
+            entry.base_read_lazy_bytes = entry.read_lazy_size_bytes
+
+        base_lazy = max(0, int(entry.base_read_lazy_bytes or 0))
+        has_builtin = base_lazy > 0
+        compat_list = list(getattr(entry, "ple_candidates", []) or [])
+        auto_ple: Optional[Path] = (
+            None
+            if has_builtin
+            else (compat_list[0] if compat_list else entry.ple_shard)
+        )
+
+        WARN = "⚠ "
+        self._cb_ple.blockSignals(True)
+        self._cb_ple.clear()
+
+        if has_builtin:
+            builtin_q = ple_tensor_type_label(md)
+            builtin_gb = base_lazy / (1024**3)
+            builtin_meta = (
+                f"{builtin_q}, {builtin_gb:.1f} GB"
+                if builtin_q
+                else f"{builtin_gb:.1f} GB"
+            )
+            builtin_lbl = f"— built-in / shard 2 ({builtin_meta}) —"
+            if auto_ple is None:
+                builtin_lbl += "  (auto)"
+            self._cb_ple.addItem(
+                builtin_lbl, userData=app_settings.PLE_BUILTIN_SENTINEL
+            )
+        else:
+            self._cb_ple.addItem("— no external engram/PLE —", userData="")
+
+        remembered = app_settings.get_ple_selection(entry.name)
+        chosen_idx = 0
+        matched_remembered = False
+
+        for c in folder:
+            c_md = read_gguf_metadata(c)
+            compatible = (c in compat_list) or is_ple_compatible(
+                entry.path, md, c, c_md, single_candidate=(len(folder) == 1)
+            )
+            q_lbl = ple_tensor_type_label(c_md, c)
+            try:
+                size_label = f"{c.stat().st_size / (1024**3):.1f} GB"
+            except OSError:
+                size_label = "size unavailable"
+            meta_tag = f"  [{q_lbl}, {size_label}]" if q_lbl else f"  ({size_label})"
+            label = f"{c.name}{meta_tag}"
+            if auto_ple is not None and c == auto_ple:
+                label += "  (auto)"
+            if not compatible:
+                label = WARN + label
+            self._cb_ple.addItem(label, userData=str(c))
+            idx = self._cb_ple.count() - 1
+            if (
+                remembered
+                and remembered
+                not in (
+                    app_settings.PLE_BUILTIN_SENTINEL,
+                    app_settings.PLE_NONE_SENTINEL,
+                )
+                and c.name == remembered
+            ):
+                chosen_idx = idx
+                matched_remembered = True
+
+        if remembered == app_settings.PLE_BUILTIN_SENTINEL and has_builtin:
+            chosen_idx = 0
+        elif remembered == app_settings.PLE_NONE_SENTINEL and not has_builtin:
+            chosen_idx = 0
+        elif not matched_remembered and auto_ple is not None:
+            for i in range(1, self._cb_ple.count()):
+                if self._cb_ple.itemData(i) == str(auto_ple):
+                    chosen_idx = i
+                    break
+
+        self._cb_ple.setCurrentIndex(chosen_idx)
+        sel = str(self._cb_ple.itemData(chosen_idx) or "")
+        if sel and sel != app_settings.PLE_BUILTIN_SENTINEL:
+            sel_path = Path(sel)
+            apply_ple_shard_selection(entry, sel_path, read_gguf_metadata(sel_path))
+        else:
+            apply_ple_shard_selection(entry, None)
+        self._ple_row.setVisible(True)
+        self._cb_ple.blockSignals(False)
 
     def _populate_draft_combo(self, entry: ModelEntry, ov: dict) -> None:
         """Fill the always-on draft dropdown from ``entry.folder_drafts``.
@@ -15933,6 +16077,47 @@ class MainWindow(QMainWindow):
         # Re-run dependent controls; the dropdown itself is the enable state.
         self._update_checkboxes(self._current_entry)
         self._refresh_setting_profile_selector()
+        self._refresh_config_preview()
+
+    def _on_ple_combo_changed(self, index: int) -> None:
+        """User picked a different external engram/PLE shard from the dropdown."""
+        if self._current_entry is None or index < 0:
+            return
+        data = self._cb_ple.itemData(index)
+        s = "" if data is None else str(data)
+        try:
+            if not s:
+                selection = app_settings.PLE_NONE_SENTINEL
+            elif s == app_settings.PLE_BUILTIN_SENTINEL:
+                selection = app_settings.PLE_BUILTIN_SENTINEL
+            else:
+                selection = Path(s).name
+            app_settings.set_ple_selection(self._current_entry.name, selection)
+        except Exception as exc:
+            self._log(f"[Warning] Could not save engram/PLE selection: {exc}")
+
+        if s and s != app_settings.PLE_BUILTIN_SENTINEL:
+            chosen = Path(s)
+            c_md = read_gguf_metadata(chosen)
+            if not is_ple_compatible(
+                self._current_entry.path,
+                self._current_entry.metadata or {},
+                chosen,
+                c_md,
+                single_candidate=(
+                    len(getattr(self._current_entry, "folder_ple_shards", []) or [])
+                    == 1
+                ),
+            ):
+                self._log(
+                    f"[Warning] Engram/PLE shard '{chosen.name}' looks incompatible "
+                    f"with '{self._current_entry.name}'. Launching anyway — "
+                    "llama-server may reject mismatched tensor dimensions."
+                )
+            apply_ple_shard_selection(self._current_entry, chosen, c_md)
+        else:
+            apply_ple_shard_selection(self._current_entry, None)
+
         self._refresh_config_preview()
 
     def _refresh_config_preview(self) -> None:
@@ -17375,7 +17560,28 @@ class MainWindow(QMainWindow):
     ) -> Dict[str, object]:
         """Resolve persisted launch options without mutating another model's UI."""
         model = copy.copy(entry)
+        model.metadata = dict(entry.metadata or {})
         overrides = app_settings.get_model_overrides(entry.name)
+
+        remembered_ple = app_settings.get_ple_selection(entry.name)
+        if remembered_ple in (
+            app_settings.PLE_BUILTIN_SENTINEL,
+            app_settings.PLE_NONE_SENTINEL,
+        ):
+            apply_ple_shard_selection(model, None)
+        elif remembered_ple:
+            chosen_ple = next(
+                (
+                    path
+                    for path in list(getattr(entry, "folder_ple_shards", []) or [])
+                    if path.name == remembered_ple
+                ),
+                None,
+            )
+            if chosen_ple is not None:
+                apply_ple_shard_selection(
+                    model, chosen_ple, read_gguf_metadata(chosen_ple)
+                )
 
         remembered_mmproj = app_settings.get_mmproj_selection(entry.name)
         if remembered_mmproj == app_settings.MMPROJ_NONE_SENTINEL or (
